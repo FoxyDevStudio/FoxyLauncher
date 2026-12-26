@@ -1127,17 +1127,52 @@ fn enabled_public_tunnel(name: &str, project: Option<&str>) -> bool {
     name.to_ascii_lowercase().ends_with(".jar") && project == Some(E4MC)
 }
 
-/// Refuse to load an enabled e4mc left by an earlier public-hosting flow.
+#[derive(Serialize, Deserialize, PartialEq)]
+pub(crate) struct ModConflict {
+    directory: PathBuf,
+    instance: String,
+    file: String,
+}
+
 pub(crate) fn check_no_public_tunnel(root: &Path, prefs: &Preferences) -> Result<()> {
-    if prefs.loader != "vanilla" {
-        let dir = mods_dir(root, prefs)?;
-        for (name, project) in content_files(&dir, false)? {
-            if enabled_public_tunnel(&name, project.as_deref()) {
-                anyhow::bail!("Disable e4mc in this profile before playing: offline accounts cannot host publicly");
-            }
-        }
-    }
+    ensure!(
+        prepare_offline_play(root, prefs, None)?.is_none(),
+        "Disable e4mc in this profile before playing: offline accounts cannot host publicly"
+    );
     Ok(())
+}
+
+/// Recompute the launch folder and mod list on confirmation, including for friend invites.
+pub(super) fn prepare_offline_play(
+    root: &Path,
+    prefs: &Preferences,
+    confirmed: Option<&ModConflict>,
+) -> Result<Option<ModConflict>> {
+    if prefs.loader == "vanilla" {
+        return Ok(None);
+    }
+    let dir = mods_dir(root, prefs)?;
+    crate::profiles::library::check(&dir)?;
+    for (name, project) in content_files(&dir, false)? {
+        if !enabled_public_tunnel(&name, project.as_deref()) {
+            continue;
+        }
+        let conflict = ModConflict {
+            directory: dir.clone(),
+            instance: prefs.instance.clone(),
+            file: name,
+        };
+        if confirmed != Some(&conflict) {
+            return Ok(Some(conflict));
+        }
+        // Only use the file found on disk, never a path supplied by the webview.
+        let src = dir.join(jar(&conflict.file)?);
+        let dst = src.with_added_extension("disabled");
+        crate::profiles::library::check(&src)?;
+        ensure!(!dst.try_exists()? && !dst.is_symlink(), "disabled_mod_exists");
+        fs::rename(src, dst)?;
+    }
+    Ok(None)
 }
 
 async fn install(
@@ -1253,6 +1288,51 @@ mod tests {
         assert!(enabled_public_tunnel("multiplayer.jar", Some(E4MC)));
         assert!(!enabled_public_tunnel("multiplayer.jar.disabled", Some(E4MC)));
         assert!(!enabled_public_tunnel("unrelated.jar", Some(OFFLINE_LAN)));
+    }
+
+    #[test]
+    fn e4mc_consent_only_disables_the_confirmed_mod_in_its_instance() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut prefs = Preferences {
+            loader: "fabric".into(),
+            build: "0.20.1".into(),
+            ..Preferences::default()
+        };
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let id = uuid::Uuid::new_v4().to_string();
+            let dir = root.path().join("instances").join(&id).join("mods");
+            fs::create_dir_all(&dir)?;
+            fs::write(dir.join("tunnel.jar"), b"original")?;
+            fs::write(dir.join("other.jar"), b"other")?;
+            save(&dir, &Registry::from([("tunnel.jar".into(), E4MC.into())]))?;
+            ids.push(id);
+        }
+        prefs.instance.clone_from(&ids[0]);
+        let check = |p: &Preferences, consent: Option<&ModConflict>| {
+            prepare_offline_play(root.path(), p, consent)
+        };
+        let prompt = check(&prefs, None)?.context("Expected confirmation")?;
+        assert!(check_no_public_tunnel(root.path(), &prefs).is_err());
+        let src = prompt.directory.join("tunnel.jar");
+        let dst = src.with_added_extension("disabled");
+        assert!(src.is_file() && !dst.exists());
+        prefs.instance.clone_from(&ids[1]);
+        let other = check(&prefs, Some(&prompt))?.context("Changed profile")?;
+        assert!(other.directory.join("tunnel.jar").is_file());
+        prefs.instance.clone_from(&ids[0]);
+        fs::write(&dst, b"keep")?;
+        assert!(check(&prefs, Some(&prompt)).is_err());
+        assert_eq!(fs::read(&dst)?, b"keep");
+        fs::remove_file(&dst)?;
+        assert!(check(&prefs, Some(&prompt))?.is_none());
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dst)?, b"original");
+        assert_eq!(fs::read(prompt.directory.join("other.jar"))?, b"other");
+        check_no_public_tunnel(root.path(), &prefs)?;
+        assert!(check(&prefs, Some(&prompt))?.is_none());
+        assert!(dst.is_file());
+        Ok(())
     }
 
     #[test]

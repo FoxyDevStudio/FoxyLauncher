@@ -93,7 +93,7 @@ function recordProblem(e: unknown) {
     ? "invalid_png"
     : msg.includes("invalid_profile")
       ? "invalid_profile"
-      : "failed";
+      : msg.includes("disabled_mod_exists") ? "disabledModExists" : "failed";
   log(error, msg);
   grove?.mood("sad");
 }
@@ -2533,15 +2533,26 @@ async function launch(friend?:string,world=false) {
   launchLock = true;
   error = null;
   paint();
+  let confirmed: api.ModConflict | undefined;
   try {
     await persist();
-    await api.runMinecraft(friend,world);
+    while (true) {
+      const conflict = await api.runMinecraft(friend, world, confirmed);
+      if (!conflict) break;
+      const instance = instances.find(i => i.id === conflict.instance)?.name;
+      const label = instance || conflict.directory.replace(/[\\/]mods$/, "").split(/[\\/]/).pop();
+      const action = await askChoice(tr("e4mcTitle"), tr("e4mcHint"),
+        [["disable", tr("disableAndPlay")]], `${label} · ${conflict.file}`);
+      if (action !== "disable") return;
+      confirmed = conflict;
+    }
   } catch (e) {
     problem(e);
   } finally {
     launchLock = false;
     grove?.limitGameFps(false);
     paint();
+    if (confirmed && tab === "mods") void loadMods();
   }
 }
 let skinActive=false;
@@ -2745,13 +2756,14 @@ function dropNotice(message: string) {
   noticeTimer = window.setTimeout(() => notice.hidePopover(), 5000);
 }
 
-async function askDrop(name: string, hint: string, choices: [string,string][]) {
+async function askChoice(name: string, hint: string, choices: [string,string][], mod = "") {
   const modal = document.createElement("dialog");
   modal.className = "link-install drop-confirm";
   modal.setAttribute("aria-labelledby","drop-name");
   modal.innerHTML = `<form method="dialog">
-    <div class="eyebrow">${icon("download")} FoxyLauncher</div>
+    <div class="eyebrow">${icon(mod ? "puzzle" : "download")} FoxyLauncher</div>
     <h2 id="drop-name"><bdi>${esc(name)}</bdi></h2>
+    ${mod ? `<div class="link-origin"><strong><bdi>${esc(mod)}</bdi></strong></div>` : ""}
     <p>${esc(hint)}</p>
     <div class="link-buttons"><button value="" autofocus>${tr("cancel")}</button>
     ${choices.map(([value,label])=>`<button value="${value}" class="mint-action">${esc(label)}</button>`).join("")}</div>
@@ -2830,7 +2842,7 @@ async function importDropped(path: string) {
       if (choices.length === 2) hint += ru ? " Выберите тип архива." : " Choose the archive type.";
     }
   }
-  const target = await askDrop(title,hint,choices);
+  const target = await askChoice(title,hint,choices);
   if (!target) return;
   if (activeJob() || skinBusy || instance !== profile.prefs.instance) return dropNotice(tr("working"));
   managing = true;

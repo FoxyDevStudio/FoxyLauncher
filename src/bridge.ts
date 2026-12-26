@@ -164,9 +164,10 @@ export async function loadVersions() {
   const releases = await invoke<typeof versions>("list_versions");
   if (releases.length) versions.splice(0, versions.length, ...releases);
 }
-export async function runMinecraft(friend?:string,world=false) {
+export type ModConflict = { directory: string; instance: string; file: string };
+export async function runMinecraft(friend?:string, world=false, disableE4mc?: ModConflict) {
   if (!desktop) throw Error("FoxyLauncher desktop required");
-  await invoke<void>("run_minecraft",{friend,world});
+  return invoke<ModConflict | null>("run_minecraft", {friend, world, disableE4mc});
 }
 
 export const listJava = () => invoke<Runtime[]>("list_java");

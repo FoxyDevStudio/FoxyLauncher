@@ -202,6 +202,9 @@ pub(crate) async fn run(
     play: bool,
     optifine_jar: Option<&[u8]>,
 ) -> Result<()> {
+    if play {
+        mods::check_no_public_tunnel(&store.minecraft, prefs)?;
+    }
     run_session(app, store, prefs, play, optifine_jar, None).await
 }
 
@@ -225,9 +228,6 @@ async fn run_session(
     optifine_jar: Option<&[u8]>,
     multiplayer: Option<&str>,
 ) -> Result<()> {
-    if play {
-        mods::check_no_public_tunnel(&store.minecraft, prefs)?;
-    }
     let key = loaders::id(prefs);
     let id = key.as_str();
     publish(app, "downloading", 0, id)?;
@@ -395,7 +395,8 @@ pub(crate) async fn run_minecraft(
     store: State<'_, Store>,
     friend: Option<String>,
     world: Option<bool>,
-) -> crate::Result<()> {
+    disable_e4mc: Option<mods::ModConflict>,
+) -> crate::Result<Option<mods::ModConflict>> {
     let social = app.state::<Social>();
     if world.unwrap_or_default() {
         return Err("Public hosting is disabled for offline Minecraft accounts".into());
@@ -437,7 +438,14 @@ pub(crate) async fn run_minecraft(
         state.busy = true;
         play || address.is_some()
     };
-    let result = async {
+    let result: Result<Option<mods::ModConflict>> = async {
+        if play {
+            if let Some(conflict) =
+                mods::prepare_offline_play(&store.minecraft, &prefs, disable_e4mc.as_ref())?
+            {
+                return Ok(Some(conflict));
+            }
+        }
         if let Some((id, sent)) = invite {
             social.acknowledge(&app, &id, &sent).await;
         }
@@ -450,7 +458,8 @@ pub(crate) async fn run_minecraft(
             None,
             address.as_deref(),
         )
-        .await
+        .await?;
+        Ok(None)
     }
     .await;
     if let Err(e) = &result {
