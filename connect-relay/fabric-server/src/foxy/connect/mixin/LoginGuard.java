@@ -35,7 +35,7 @@ abstract class LoginGuard {
 
     @Inject(method="method_52420",at=@At("HEAD"),cancellable=true)
     private void foxy$success(GameProfile profile,CallbackInfo ci) {
-        if (!field_14162.method_3828() || !ServerAdapter.matches(field_14158,profile.getId())) {
+        if (!ServerAdapter.matches(field_14158,profile.getId())) {
             ci.cancel();
             ((class_3248)(Object)this).method_14380(class_2561.method_43470("Foxy Connect: profile mismatch"));
         }
