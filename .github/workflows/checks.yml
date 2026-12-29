@@ -18,7 +18,7 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci --ignore-scripts
-      - run: node --test connect-relay/relay.test.mjs connect-relay/rights.test.mjs
+      - run: node --test connect-relay/*.test.mjs
       - run: npm ci --ignore-scripts --prefix connect-relay/tests
       - run: npm test --prefix connect-relay/tests
       - run: npm exec -- tsc --noEmit

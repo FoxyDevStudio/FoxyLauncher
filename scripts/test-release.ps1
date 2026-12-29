@@ -4,6 +4,8 @@ $sign = ($wf -split '(?m)^  sign_update:')[1] -split '(?m)^  verify:' | Select-O
 if (!$sign -or $sign -match 'actions/checkout|npm |cargo test|node_modules' -or $sign -notmatch 'environment: updater-signing') { throw 'Signer isolation' }
 if (($wf -split 'secrets.TAURI_SIGNING_PRIVATE_KEY').Length -ne 2 -or $sign -notmatch 'secrets.TAURI_SIGNING_PRIVATE_KEY') {throw 'Secret scope'}
 if ($wf -notmatch 'attest-build-provenance@' -or $wf -notmatch 'Draft mismatch' -or $wf -notmatch 'Incomplete or unexpected') { throw 'Incomplete release validation' }
+if ($wf -match 'signpath|Get-AuthenticodeSignature' -or $wf -notmatch 'verify_release_package') { throw 'Unexpected Windows signing policy' }
+if ($sign -notmatch 'needs\.bundle\.outputs\.digest' -or $sign -notmatch 'Get-FileHash.*-Algorithm SHA256' -or $wf -notmatch 'SHA256SUMS\.txt') { throw 'Missing installer integrity check' }
 foreach ($line in $wf.Split([char]10)) {
   if ($line -match 'uses:' -and $line.Trim() -notmatch '@[0-9a-f]{40}$') { throw 'Action is not pinned' }
 }

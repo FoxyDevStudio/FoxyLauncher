@@ -40,7 +40,7 @@ jobs:
     needs: checks
     runs-on: windows-2025
     outputs:
-      artifact: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.binary.outputs.digest }}
       version: ${{ steps.meta.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -61,53 +61,23 @@ jobs:
         run: |
           if ($env:FOXY_PROJECT_URL -cnotmatch '^https://[a-z0-9]+\.supabase\.co$' -or $env:FOXY_PUBLISHABLE_KEY -cnotmatch '^sb_publishable_[a-zA-Z0-9_-]+$') { throw 'Public configuration required' }
           npm run tauri build -- --no-bundle -- --locked
+      - id: binary
+        run: |
+          $file = Get-Item src-tauri/target/release/foxy-launcher.exe
+          ./.github/verify-windows.ps1 -Path $file.FullName
+          "digest=$((Get-FileHash $file.FullName -Algorithm SHA256).Hash)" >> $env:GITHUB_OUTPUT
       - id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: unsigned-launcher-${{ github.run_attempt }}
+          name: launcher-${{ github.run_attempt }}
           path: src-tauri/target/release/foxy-launcher.exe
           if-no-files-found: error
 
-  launcher:
-    needs: [build]
-    runs-on: windows-2025
-    environment: signpath
-    outputs:
-      digest: ${{ steps.verify.outputs.digest }}
-    steps:
-      - uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
-          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
-          artifact-configuration-slug: launcher
-          github-artifact-id: ${{ needs.build.outputs.artifact }}
-          parameters: |
-            version: ${{ toJSON(needs.build.outputs.version) }}
-          wait-for-completion: true
-          wait-for-completion-timeout-in-seconds: 5400
-          output-artifact-directory: out
-      - id: verify
-        env:
-          CERT: ${{ vars.SIGNPATH_CERT_THUMBPRINT }}
-          VERSION: ${{ needs.build.outputs.version }}
-        run: |
-          $file=Get-Item out/foxy-launcher.exe
-          $sig=Get-AuthenticodeSignature $file.FullName
-          if (!$env:CERT -or $sig.Status -ne 'Valid' -or $sig.SignerCertificate.Thumbprint -ne $env:CERT -or $file.VersionInfo.ProductName -cne 'FoxyLauncher' -or $file.VersionInfo.ProductVersion -cne $env:VERSION) { throw 'Unexpected binary' }
-          "digest=$((Get-FileHash $file.FullName).Hash)" >> $env:GITHUB_OUTPUT
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: signed-launcher-${{ github.run_attempt }}
-          path: out/foxy-launcher.exe
-          if-no-files-found: error
-
   bundle:
-    needs: [launcher, build]
+    needs: build
     runs-on: windows-2025
     outputs:
-      artifact: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.package.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -116,61 +86,34 @@ jobs:
       - run: npm run build
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: signed-launcher-${{ github.run_attempt }}
+          name: launcher-${{ github.run_attempt }}
           path: src-tauri/target/release
-      - env:
-          EXPECTED: ${{ needs.launcher.outputs.digest }}
+      - id: package
+        env:
+          EXPECTED: ${{ needs.build.outputs.digest }}
           VERSION: ${{ needs.build.outputs.version }}
         run: |
           $file='src-tauri/target/release/foxy-launcher.exe'
           if ((Get-FileHash $file).Hash -ne $env:EXPECTED) { throw 'Wrong launcher' }
           npm run tauri bundle -- --bundles nsis --no-binary-patching
           if ($LASTEXITCODE -or (Get-FileHash $file).Hash -ne $env:EXPECTED) { throw 'Packaging failed' }
-          Copy-Item "src-tauri/target/release/bundle/nsis/FoxyLauncher_$($env:VERSION)_x64-setup.exe" FoxyLauncher-setup.exe
+          $installer=Get-Item "src-tauri/target/release/bundle/nsis/FoxyLauncher_$($env:VERSION)_x64-setup.exe"
+          ./.github/verify-windows.ps1 -Path $installer.FullName
+          $hash=(Get-FileHash $installer.FullName -Algorithm SHA256).Hash
+          "digest=$hash" >> $env:GITHUB_OUTPUT
+          "NSIS SHA-256: $hash" >> $env:GITHUB_STEP_SUMMARY
+          Copy-Item $installer.FullName FoxyLauncher-setup.exe
       - id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: unsigned-installer-${{ github.run_attempt }}
+          name: installer-${{ github.run_attempt }}
           path: FoxyLauncher-setup.exe
           if-no-files-found: error
 
-  installer:
-    needs: [bundle, build]
-    runs-on: windows-2025
-    environment: signpath
-    outputs:
-      digest: ${{ steps.verify.outputs.digest }}
-    steps:
-      - uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
-          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
-          artifact-configuration-slug: installer
-          github-artifact-id: ${{ needs.bundle.outputs.artifact }}
-          parameters: |
-            version: ${{ toJSON(needs.build.outputs.version) }}
-          wait-for-completion: true
-          wait-for-completion-timeout-in-seconds: 5400
-          output-artifact-directory: out
-      - id: verify
-        env:
-          CERT: ${{ vars.SIGNPATH_CERT_THUMBPRINT }}
-          VERSION: ${{ needs.build.outputs.version }}
-        run: |
-          $file=Get-Item out/FoxyLauncher-setup.exe
-          $sig=Get-AuthenticodeSignature $file.FullName
-          if (!$env:CERT -or $sig.Status -ne 'Valid' -or $sig.SignerCertificate.Thumbprint -ne $env:CERT -or $file.VersionInfo.ProductName -cne 'FoxyLauncher' -or $file.VersionInfo.ProductVersion -cne $env:VERSION) { throw 'Unexpected binary' }
-          "digest=$((Get-FileHash $file.FullName).Hash)" >> $env:GITHUB_OUTPUT
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: signed-installer-${{ github.run_attempt }}
-          path: out/FoxyLauncher-setup.exe
-          if-no-files-found: error
-
   sign_update:
-    needs: [build, installer]
+    # Without an isolated signer, the maintainer signs and verifies the installer locally.
+    if: vars.FOXY_UPDATER_RUNNER == 'enabled'
+    needs: [build, bundle]
     runs-on:
       group: foxy-release
       labels: foxy-updater
@@ -178,15 +121,15 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: signed-installer-${{ github.run_attempt }}
+          name: installer-${{ github.run_attempt }}
           path: package
       - env:
-          EXPECTED: ${{ needs.installer.outputs.digest }}
+          EXPECTED: ${{ needs.bundle.outputs.digest }}
           VERSION: ${{ needs.build.outputs.version }}
-          CERT: ${{ vars.SIGNPATH_CERT_THUMBPRINT }}
         run: |
-          $sig=Get-AuthenticodeSignature package/FoxyLauncher-setup.exe
-          if ($env:VERSION -cnotmatch '^\d+\.\d+\.\d+$' -or $env:GITHUB_REF_NAME -cne "v$env:VERSION" -or (Get-ChildItem package -Force).Count -ne 1 -or !$env:CERT -or $sig.Status -ne 'Valid' -or $sig.SignerCertificate.Thumbprint -ne $env:CERT -or (Get-FileHash package/FoxyLauncher-setup.exe).Hash -ne $env:EXPECTED) { throw 'Signer input rejected' }
+          $file=Get-Item -LiteralPath package/FoxyLauncher-setup.exe
+          if ($file.VersionInfo.ProductName -cne 'FoxyLauncher' -or $file.VersionInfo.ProductVersion -cne $env:VERSION -or $file.VersionInfo.FileVersion -cne $env:VERSION) { throw 'Unexpected installer' }
+          if ($env:VERSION -cnotmatch '^\d+\.\d+\.\d+$' -or $env:GITHUB_REF_NAME -cne "v$env:VERSION" -or (Get-ChildItem package -Force).Count -ne 1 -or $env:EXPECTED -cnotmatch '^[A-F0-9]{64}$' -or (Get-FileHash $file.FullName -Algorithm SHA256).Hash -ne $env:EXPECTED) { throw 'Signer input rejected' }
           Rename-Item package/FoxyLauncher-setup.exe "FoxyLauncher_$($env:VERSION)_x64-setup.exe"
       - env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -221,7 +164,7 @@ jobs:
           if ($LASTEXITCODE -or !($log -match '1 passed; 0 failed')) { throw 'Package verification failed' }
 
   publish:
-    needs: [verify, installer, build]
+    needs: [verify, bundle, build]
     runs-on: windows-2025
     environment: release
     permissions:
@@ -235,7 +178,7 @@ jobs:
           name: release-${{ github.run_attempt }}
           path: package
       - env:
-          EXPECTED: ${{ needs.installer.outputs.digest }}
+          EXPECTED: ${{ needs.bundle.outputs.digest }}
           VERSION: ${{ needs.build.outputs.version }}
         run: |
           Set-Location package
