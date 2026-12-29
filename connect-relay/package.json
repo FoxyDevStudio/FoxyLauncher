@@ -1,0 +1,12 @@
+{
+  "name": "foxy-connect-relay",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node serve.mjs",
+    "test": "node --test *.test.mjs"
+  },
+  "dependencies": {
+    "pg": "^8.16.3"
+  }
+}

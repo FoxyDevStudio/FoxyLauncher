@@ -6,7 +6,7 @@ type Room = {
 };
 type Linked = { state:"linked"; authenticated:boolean; id:string; binding:string; contacts:{id:string;tag:string}[]; room:Room|null };
 type Lobby = { state:"unlinked"|"other_profile"|"relink" } | {state:"waiting";check:string} | Linked;
-type UI = { t:(ru:string,en:string)=>string; escape:(s:string)=>string; name:()=>string };
+type UI = { t:(ru:string,en:string)=>string; escape:(s:string)=>string; name:()=>string; launch:(target:string)=>Promise<void> };
 
 let ui:UI;
 let current:Lobby|undefined;
@@ -52,13 +52,11 @@ function content(){
     const partner=room?.host===id?room.guest:room?.host;
     return `<div class="peer"><small>${login} · ${esc(current.id)}</small>${button("unlink",t("Отвязать","Unlink"),current.binding)}</div>
       ${roomContent(current)}
-      <small>${current.authenticated && room?.accepted && contacts.some(c=>c.id===partner)
-        ? t("Оба участника вошли в лобби по Foxy ID. Подключение к миру пока недоступно.",
-            "Both players joined the lobby with Foxy ID. Joining a world is not available yet.")
-        : t("Приватное лобби для двух друзей. Приглашение не запускает Minecraft.",
-            "Private lobby for two friends. Accepting an invitation does not start Minecraft.")}</small>
-      ${current.room?`<small>${t("Оставьте раздел открытым. Без связи участие завершится в течение 90 секунд.",
-        "Keep this section open. Your connection expires within 90 seconds of inactivity.")}</small>`:""}`;
+      ${current.authenticated && room?.accepted && room.invitation && contacts.some(c=>c.id===partner)
+        ? `<div class="peer">${button("play",t("Войти в мир","Join world"))}</div>
+            <small>${t("Оба игрока должны нажать «Войти в мир». Нужны Minecraft 1.21.1 и сертификат Foxy Connect.","Both players must choose Join world. Requires Minecraft 1.21.1 and a Foxy Connect certificate.")}</small>`
+        : `<small>${t("Приватное лобби для двух друзей. Оставьте раздел открытым до запуска игры.",
+            "Private lobby for two friends. Keep this panel open until launch.")}</small>`}`;
   }
   if(current.state==="relink")return `<small>${t("Сессия устройства изменилась. В Hub откройте Foxy ID, отвяжите устройство и подтвердите новую привязку.",
     "Device session changed. Open Foxy ID in the Hub, unlink this device, then approve a new link.")}</small>`;
@@ -160,6 +158,11 @@ export function initConnect(callbacks:UI){
     const b=(e.target as Element).closest<HTMLButtonElement>("#foxy-connect button[data-connect]");
     if(!b || b.disabled)return;
     const op=b.dataset.connect!;
+    if(op==="play"){
+      const room=current?.state==="linked" && current.authenticated ? current.room : null;
+      if(room?.accepted && room.invitation)void ui.launch(`connect:${room.id}:${room.invitation}`);
+      return;
+    }
     if(op==="toggle"){
       if(opened){resetConnect();return;}
       opened=true;

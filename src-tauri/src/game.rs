@@ -6,7 +6,7 @@ pub(crate) mod loaders;
 pub(crate) mod mods;
 pub(crate) mod server_host;
 mod skin;
-use crate::social::{Game as Activity, Social};
+use crate::social::{connect::Invitation, Game as Activity, Social};
 
 use crate::{Status, Store};
 use anyhow::{Context, Result};
@@ -222,7 +222,7 @@ pub(crate) async fn run(
     if play {
         mods::check_no_public_tunnel(&store.minecraft, prefs).await?;
     }
-    run_session(app, store, prefs, play, optifine_jar, None).await
+    run_session(app, store, prefs, play, optifine_jar, None, None).await
 }
 
 // On first run the accessibility introduction consumes the Quick Play request.
@@ -244,6 +244,7 @@ async fn run_session(
     play: bool,
     optifine_jar: Option<&[u8]>,
     multiplayer: Option<&str>,
+    invitation: Option<Invitation>,
 ) -> Result<()> {
     let key = loaders::id(prefs);
     let id = key.as_str();
@@ -305,6 +306,14 @@ async fn run_session(
         return publish(app, "ready", 100, id);
     }
     publish(app, "starting", 99, id)?;
+    let social = app.state::<Social>();
+    let transport = if let Some(invite) = invitation {
+        app.emit("game:log", "Foxy Connect · Waiting for both players")?;
+        Some((invite, invite.open(&social, store).await?))
+    } else {
+        None
+    };
+    let local = transport.as_ref().map(|(_, t)| t.address()).transpose()?;
     let proxy = match skin::start(store, prefs).await {
         Ok(value) => value,
         Err(error) => {
@@ -319,7 +328,7 @@ async fn run_session(
         .map(|s| s.arguments.to_vec())
         .unwrap_or_default();
     let mut cmd = java::launch_with_agent(&exe, &game, root, prefs, Some(&extra))?;
-    if let Some(address) = multiplayer {
+    if let Some(address) = local.as_deref().or(multiplayer) {
         let mut numbers = prefs
             .version
             .split('.')
@@ -342,7 +351,9 @@ async fn run_session(
         s.game = Some(Activity::new(store, prefs));
     });
     let session = app.state::<SkinSession>();
-    session.serving.store(proxy.is_some(), Ordering::Relaxed);
+    session
+        .serving
+        .store(proxy.is_some() || transport.is_some(), Ordering::Relaxed);
     let _ = app.emit("game:skin-active", proxy.is_some());
     let _ = publish(app, "launching", 100, id);
     if let Some(window) = app.get_webview_window("main") {
@@ -360,20 +371,43 @@ async fn run_session(
     let stderr = child.stderr.take().context("stderr")?;
     let tail = Mutex::new(crash::Tail::default());
     let (status, log_result) = {
-        let drain = async {
-            tokio::join!(
-                logs(stdout, "stdout", app, id, &tail),
-                logs(stderr, "stderr", app, id, &tail)
-            )
-        };
-        tokio::pin!(drain);
-        // A helper spawned by Java may inherit the pipes and outlive Minecraft.
-        tokio::select! {
-            status = child.wait() => {
-                let result = tokio::time::timeout(std::time::Duration::from_secs(2), drain).await;
-                (status, result.ok())
+        let pid = child.id();
+        let wait = async {
+            let drain = async {
+                tokio::join!(
+                    logs(stdout, "stdout", app, id, &tail),
+                    logs(stderr, "stderr", app, id, &tail)
+                )
+            };
+            tokio::pin!(drain);
+            // A helper spawned by Java may inherit the pipes and outlive Minecraft.
+            tokio::select! {
+                status = child.wait() => {
+                    let result = tokio::time::timeout(std::time::Duration::from_secs(2), drain).await;
+                    (status, result.ok())
+                }
+                result = &mut drain => (child.wait().await, Some(result)),
             }
-            result = &mut drain => (child.wait().await, Some(result)),
+        };
+        tokio::pin!(wait);
+        if let Some((invite, tunnel)) = transport {
+            let forward = async {
+                tokio::select! {
+                    r=tunnel.forward(pid.context("Minecraft PID")?)=>r,
+                    r=invite.heartbeat(&social,store)=>r,
+                }
+            };
+            tokio::select! {
+                result=&mut wait=>result,
+                result=forward=>{
+                    if let Err(error)=result {
+                        let _=app.emit("game:log",format!("Foxy Connect: {error:#}"));
+                    }
+                    wait.await
+                }
+            }
+        } else {
+            wait.await
         }
     };
     app.state::<Social>().update(app, |s| s.game = None);
@@ -409,8 +443,7 @@ async fn run_session(
     }
 }
 
-// Until a separate authenticated transport exists, never use a peer address
-// supplied by IPC, presence, or a cached invitation.
+// Never dial an address supplied by IPC, presence or a cached invitation.
 fn local_join(target: Option<&str>, world: bool) -> crate::Result<bool> {
     match (world, target) {
         (false, None) => Ok(false),
@@ -421,6 +454,7 @@ fn local_join(target: Option<&str>, world: bool) -> crate::Result<bool> {
 
 #[tauri::command]
 pub(crate) async fn run_minecraft(
+    window: tauri::Window,
     app: AppHandle,
     store: State<'_, Store>,
     friend: Option<String>,
@@ -429,7 +463,19 @@ pub(crate) async fn run_minecraft(
 ) -> crate::Result<Option<mods::ModConflict>> {
     let mut prefs = store.lock()?.profile.prefs.clone();
     let mut address = None;
-    if local_join(friend.as_deref(), world.unwrap_or_default())? {
+    let mut invitation = None;
+    if let Some(target) = friend.as_deref().and_then(|s| s.strip_prefix("connect:")) {
+        if window.label() != "main" || !cfg!(windows) {
+            return Err("Foxy Connect requires the Windows launcher".into());
+        }
+        if world.unwrap_or_default()
+            || prefs.version != "1.21.1"
+            || !matches!(prefs.loader.as_str(), "fabric" | "vanilla")
+        {
+            return Err("Foxy Connect requires Minecraft 1.21.1 (Fabric or vanilla)".into());
+        }
+        invitation = Some(Invitation::parse(target, &store.folder)?);
+    } else if local_join(friend.as_deref(), world.unwrap_or_default())? {
         let social = app.state::<Social>();
         let live = social.live.lock().map_err(|_| "social lock")?;
         let game = live
@@ -459,7 +505,7 @@ pub(crate) async fn run_minecraft(
         let play =
             prefs.loader == "local" || state.profile.installed.contains(&loaders::id(&prefs));
         state.busy = true;
-        play || address.is_some()
+        play || address.is_some() || invitation.is_some()
     };
     let result: Result<Option<mods::ModConflict>> = async {
         if play {
@@ -468,7 +514,16 @@ pub(crate) async fn run_minecraft(
             }
         }
 
-        run_session(&app, &store, &prefs, play, None, address.as_deref()).await?;
+        run_session(
+            &app,
+            &store,
+            &prefs,
+            play,
+            None,
+            address.as_deref(),
+            invitation,
+        )
+        .await?;
         Ok(None)
     }
     .await;

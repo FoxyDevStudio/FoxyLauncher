@@ -6,6 +6,8 @@ import java.io.IOException;
 import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
 import java.security.PublicKey;
+import java.security.Signature;
+import java.nio.charset.StandardCharsets;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.IdentityHashMap;
 import java.util.UUID;
@@ -26,6 +28,18 @@ public final class ServerAdapter {
             return KeyFactory.getInstance("Ed25519").generatePublic(new X509EncodedKeySpec(Files.readAllBytes(file)));
         } catch (IOException | GeneralSecurityException e) {
             return null;
+        }
+    }
+
+    static boolean verifyOpen(String body, byte[] signature) {
+        if (KEY == null) return false;
+        try {
+            Signature verifier = Signature.getInstance("Ed25519");
+            verifier.initVerify(KEY);
+            verifier.update(body.getBytes(StandardCharsets.US_ASCII));
+            return verifier.verify(signature);
+        } catch (GeneralSecurityException e) {
+            return false;
         }
     }
 

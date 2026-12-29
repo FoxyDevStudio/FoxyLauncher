@@ -1,3 +1,4 @@
+mod transport;
 use super::{public_project_key, valid_project, Social};
 use crate::{profiles::active_profile_id, Store};
 use serde::{Deserialize, Serialize};
@@ -114,13 +115,20 @@ pub(crate) async fn foxy_connect(
     if window.label() != "main" {
         return Err("invalid_device".into());
     }
+    let profile = active_profile_id(&store.folder)?;
+    let bytes = rpc(&s, "foxy_lobby", request.body(profile)?).await?;
+    if active_profile_id(&store.folder)? != profile {
+        return Err("wrong_profile".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| "unavailable".into())
+}
+
+async fn rpc(s: &Social, method: &str, body: Value) -> crate::Result<Vec<u8>> {
     let url = &s.config.supabase_url;
     let key = &s.config.supabase_anon_key;
     if !valid_project(url) || !public_project_key(key) {
         return Err("not_configured".into());
     }
-    let profile = active_profile_id(&store.folder)?;
-    let body = request.body(profile)?;
     let token = {
         let session = s.session.lock().await;
         if session.0.is_empty()
@@ -133,7 +141,7 @@ pub(crate) async fn foxy_connect(
     };
     let mut res = s
         .http
-        .post(format!("{url}/rest/v1/rpc/foxy_lobby"))
+        .post(format!("{url}/rest/v1/rpc/{method}"))
         .header("apikey", key)
         .bearer_auth(&token)
         .json(&body)
@@ -158,10 +166,68 @@ pub(crate) async fn foxy_connect(
     if !res.status().is_success() {
         return Err(server_error(&bytes));
     }
-    if active_profile_id(&store.folder)? != profile {
-        return Err("wrong_profile".into());
+    Ok(bytes)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Invitation {
+    room: Uuid,
+    id: Uuid,
+    profile: Uuid,
+}
+
+impl Invitation {
+    pub(crate) fn parse(target: &str, folder: &std::path::Path) -> crate::Result<Self> {
+        let (room, id) = target.split_once(':').ok_or("invalid invitation")?;
+        Ok(Self {
+            room: room.parse().map_err(|_| "invalid room")?,
+            id: id.parse().map_err(|_| "invalid invitation")?,
+            profile: active_profile_id(folder)?,
+        })
     }
-    serde_json::from_slice(&bytes).map_err(|_| "unavailable".into())
+
+    async fn check(self, s: &Social, store: &Store) -> anyhow::Result<()> {
+        use anyhow::{ensure, Error};
+        ensure!(
+            active_profile_id(&store.folder).map_err(Error::msg)? == self.profile,
+            "wrong_profile"
+        );
+        let body = Request::Status {}.body(self.profile).map_err(Error::msg)?;
+        let bytes = rpc(s, "foxy_lobby", body).await.map_err(Error::msg)?;
+        let lobby: Lobby = serde_json::from_slice(&bytes)?;
+        ensure!(
+            matches!(lobby,Lobby::Linked {authenticated:true,id,room:Some(r),..}
+           if r.id==self.room && r.accepted && r.invitation==Some(self.id) &&
+              (r.host==id || r.guest==Some(id))),
+            "Foxy Connect: invitation unavailable"
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn heartbeat(self, s: &Social, store: &Store) -> anyhow::Result<()> {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+            self.check(s, store).await?;
+        }
+    }
+
+    pub(crate) async fn open(self, s: &Social, store: &Store) -> anyhow::Result<transport::Tunnel> {
+        self.check(s, store).await?;
+        let device = transport::Device::load(&store.folder)?;
+        let payload = json!({"room_ref":self.room,"invitation_ref":self.id,
+             "profile_ref":self.profile,"fingerprint":device.fingerprint});
+        let data = rpc(s, "foxy_connect_login", payload)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(
+            serde_json::from_slice::<bool>(&data)?,
+            "Foxy Connect: device rejected"
+        );
+        tokio::select! {
+           tunnel=device.open(self.room,self.id)=>tunnel,
+           result=self.heartbeat(s,store)=>{result?; anyhow::bail!("Invitation expired")},
+        }
+    }
 }
 
 #[cfg(test)]

@@ -81,7 +81,7 @@ async function refresh(){
 }
 export function initFriends(callbacks:UI){
   ui=callbacks;
-  initConnect({t,escape:ui.escape,name:()=>ui.profile().prefs.nickname});
+  initConnect({t,escape:ui.escape,launch:ui.launch,name:()=>ui.profile().prefs.nickname});
   document.addEventListener("input",e=>{
     if(e.target instanceof HTMLInputElement&&e.target.id==="friend-code")draft=e.target.value;
   });
