@@ -23,13 +23,13 @@ abstract class LoginGuard {
 
     @Inject(method="method_12641",at=@At("HEAD"),cancellable=true)
     private void foxy$hello(class_2915 packet,CallbackInfo ci) {
-        if (foxy$denied || !field_14162.method_3828() || !ServerAdapter.admitted(field_14158)) {
+        if (foxy$denied || !ServerAdapter.admitted(field_14158)) {
             ci.cancel();
             if (foxy$denied) return;
             foxy$denied = true;
             // A synchronous vanilla disconnect must not wait on its own Netty event loop.
             class_3248 handler = (class_3248)(Object)this;
-            field_14162.execute(() -> handler.method_14380(class_2561.method_43470("Foxy Connect: verified session required")));
+            field_14162.execute(() -> handler.method_14380(class_2561.method_43470("Foxy Connect: accepted invitation required")));
         }
     }
 

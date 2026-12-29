@@ -14,6 +14,13 @@ test("a confirmed invitation alone never authorizes a game",async()=>{
   assert.equal(await approved(room,[host,guest],async()=>({ok:true})),false);
   assert.equal(await approved({...room,scope:"unknown"},[host,guest]),false);
 });
+test("accepted invitation and Foxy identities authorize the game without a Microsoft session",async()=>{
+  const game={...room,host:{...host,minecraft_id:"00000000-0000-4000-8000-000000000001"},
+    guest:{...guest,minecraft_id:"00000000-0000-4000-8000-000000000002"}};
+  assert.equal(await approved(game,[guest,host]),true);
+  const duplicate={...game,guest:{...game.guest,minecraft_id:game.host.minecraft_id}};
+  assert.equal(await approved(duplicate,[guest,host]),false);
+});
 test("same two current profiles and bindings required even in diagnostics",async()=>{
   const session={...room,scope:"diagnostic"};
   assert.ok(await approved(session,[guest,host]));

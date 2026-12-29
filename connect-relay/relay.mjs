@@ -27,7 +27,8 @@ export function roomBudget(now = performance.now(), remaining = 1024 ** 3) {
 }
 
 // This is server state. A client never supplies a role, Foxy ID, destination or
-// entitlement result. Only a trusted verifier may authorize the game scope.
+// identity result. The accepted invitation plus both Foxy identities authorize
+// the game scope; an external verifier is optional and only confirms the UUIDs.
 export async function approved(session, members, verifyGame) {
   if (!Array.isArray(members) || members.length !== 2) return false;
   const [host,guest] = roles.map(role => members.find(row => row.slot === role));
@@ -40,9 +41,10 @@ export async function approved(session, members, verifyGame) {
     }
   }
   if (session.scope === "diagnostic") return true;
-  if (session.scope !== "game" || !verifyGame) return false;
+  if (session.scope !== "game") return false;
   const ids = [session.host.minecraft_id,session.guest.minecraft_id];
   if (!ids.every(validId) || ids[0] === ids[1]) return false;
+  if (!verifyGame) return true;
   const decisions = await Promise.all([host,guest].map(m => verifyGame(m, session.room, session.invitation)));
   return decisions.every((v,i) => v === ids[i]);
 }
