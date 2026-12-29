@@ -39,6 +39,9 @@
   "bundle": {
     "active": true,
     "icon": ["icons/icon.ico", "icons/icon.png"],
+    "windows": {
+      "webviewInstallMode": { "type": "downloadBootstrapper", "silent": true }
+    },
     "resources": {
       "../LICENSE": "LICENSE",
       "../THIRD-PARTY/": "THIRD-PARTY/"
