@@ -71,8 +71,9 @@ fn identify(bytes: &[u8], game: &str) -> Result<String> {
     anyhow::bail!("OptiFine JAR does not match Minecraft {game}")
 }
 
-fn copy_tree(from: &Path, to: &Path) -> Result<()> {
-    ensure!(!to.is_symlink(), "Linked destination");
+pub(super) fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    crate::profiles::library::check(from)?;
+    crate::profiles::library::check(to)?;
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
@@ -80,7 +81,10 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
         if entry.file_type()?.is_dir() {
             copy_tree(&entry.path(), &dest)?;
         } else if entry.file_type()?.is_file() {
-            crate::atomic_file(to, &dest, &fs::read(entry.path())?).map_err(anyhow::Error::msg)?;
+            crate::profiles::library::check(&dest)?;
+            let mut temp = tempfile::NamedTempFile::new_in(to)?;
+            crate::profiles::library::copy_local(&entry.path(), &mut temp, 2_u64 << 30)?;
+            temp.persist(dest)?;
         }
     }
     Ok(())
@@ -195,11 +199,13 @@ pub(in crate::game) async fn install(
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    let profile: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let mut profile: Value = serde_json::from_slice(&fs::read(&path)?)?;
     ensure!(
         profile["id"] == name && profile["inheritsFrom"] == *game,
         "Unexpected OptiFine profile"
     );
+    pin_generated(&work, &mut profile)?;
+    fs::write(&path, serde_json::to_vec_pretty(&profile)?)?;
     copy_tree(&work.join("libraries"), &root.join("libraries"))?;
     copy_tree(
         &work.join("versions").join(&name),

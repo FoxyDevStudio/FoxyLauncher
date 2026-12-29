@@ -11,7 +11,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
 
 #[derive(Serialize, Deserialize)]
@@ -47,6 +47,14 @@ pub(crate) fn accounts(folder: &Path) -> crate::Result<Vec<Account>> {
     load_accounts(folder)
         .and_then(|list| list.context("Missing accounts"))
         .map_err(|e| e.to_string())
+}
+
+pub(crate) fn active_profile_id(folder: &Path) -> crate::Result<Uuid> {
+    accounts(folder)?
+        .into_iter()
+        .find(|a| a.active)
+        .and_then(|a| Uuid::parse_str(&a.id).ok())
+        .ok_or_else(|| "wrong_profile".to_owned())
 }
 
 fn apply_account(profile: &mut Profile, list: &[Account]) -> Result<()> {
@@ -160,6 +168,7 @@ pub(crate) fn account_action(
     write(&store.folder, "accounts.json", &list).map_err(|e| e.to_string())?;
     state.profile = next;
     drop(state);
+    app.state::<crate::social::Social>().changed(&app);
     if changed {
         app.emit("mascot:skin-changed", skin)
             .map_err(|e| e.to_string())?;
@@ -284,13 +293,17 @@ fn instances(root: &Path) -> Result<Vec<Instance>> {
             items.push(item);
         }
     }
-    items.sort_by_key(|i| i.name.to_lowercase());
+    items.sort_by_cached_key(|i| i.name.to_lowercase());
     Ok(items)
 }
 
 #[tauri::command]
-pub(crate) fn list_instances(store: State<Store>) -> crate::Result<Vec<Instance>> {
-    instances(&store.minecraft).map_err(|e| e.to_string())
+pub(crate) async fn list_instances(store: State<'_, Store>) -> crate::Result<Vec<Instance>> {
+    let root = store.minecraft.clone();
+    tokio::task::spawn_blocking(move || instances(&root))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 pub(crate) fn save_settings(
@@ -462,6 +475,23 @@ mod tests {
             }),
         }
     }
+    #[test]
+    fn connect_id_follows_active_profile_and_survives_rename() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let folder = dir.path();
+        let mut list = Vec::new();
+        change_account(&mut list, "add", "", "Alex")?;
+        write(folder, "accounts.json", &list)?;
+        let first = active_profile_id(folder).unwrap();
+        change_account(&mut list, "rename", &first.to_string(), "Alice")?;
+        write(folder, "accounts.json", &list)?;
+        assert_eq!(active_profile_id(folder).unwrap(), first);
+        change_account(&mut list, "add", "", "Steve")?;
+        write(folder, "accounts.json", &list)?;
+        assert_ne!(active_profile_id(folder).unwrap(), first);
+        Ok(())
+    }
+
     #[test]
     fn restore_recovers_profile_and_active_account_together() -> Result<()> {
         let dir = tempfile::tempdir()?;

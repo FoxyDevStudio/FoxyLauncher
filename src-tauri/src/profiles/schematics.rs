@@ -7,10 +7,12 @@ use crate::{game::mods::safe_path, Store};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{BTreeMap, HashSet},
     fs,
     io::Read,
     path::{Path, PathBuf},
-    time::UNIX_EPOCH,
+    sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tauri::State;
 use tokio::task::spawn_blocking;
@@ -25,13 +27,89 @@ pub(crate) struct Schematic {
     metadata: Option<Metadata>,
 }
 
+#[derive(Serialize)]
+pub(crate) struct Listing {
+    items: Vec<Schematic>,
+    installed: Vec<(String, String)>,
+}
+
+#[derive(Clone)]
+struct Cached {
+    modified: SystemTime,
+    size: u64,
+    metadata: Option<Metadata>,
+    digest: Option<String>,
+}
+
+// Only presentation data is cached. Import, preview and installation validate the source again.
+static METADATA: Mutex<BTreeMap<PathBuf, Cached>> = Mutex::new(BTreeMap::new());
+
+fn invalidate(path: &Path) {
+    if let Ok(mut cache) = METADATA.lock() {
+        cache.remove(path);
+    }
+}
+
+fn inspect(path: &Path, info: &fs::Metadata, tracked: bool) -> Result<Cached> {
+    let modified = info.modified()?;
+    // A copied file can retain both the size and timestamp of the original.
+    // Only files referenced by installation receipts need a fresh checksum.
+    let digest = if tracked && info.len() <= catalog::MAX_FILE {
+        file_digest(path, info.len()).ok()
+    } else {
+        None
+    };
+    if let Ok(cache) = METADATA.lock() {
+        if let Some(item) = cache.get(path) {
+            if item.size == info.len() && item.modified == modified && item.digest == digest {
+                return Ok(item.clone());
+            }
+        }
+    }
+    let mut item = Cached {
+        size: info.len(),
+        modified,
+        metadata: None,
+        digest,
+    };
+    if path
+        .extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("litematic"))
+    {
+        item.metadata = metadata(path).ok();
+    }
+    if item.metadata.as_ref().is_some_and(|m| {
+        m.name.as_ref().map_or(0, String::len) + m.author.as_ref().map_or(0, String::len) > 4096
+    }) {
+        return Ok(item);
+    }
+    if let Ok(mut cache) = METADATA.lock() {
+        if cache.len() >= 2048 {
+            cache.clear();
+        }
+        cache.insert(path.to_owned(), item.clone());
+    }
+    Ok(item)
+}
+
+fn file_digest(path: &Path, size: u64) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut file = fs::File::open(path)?.take(size + 1);
+    let mut hash = Sha256::new();
+    anyhow::ensure!(
+        std::io::copy(&mut file, &mut hash)? == size,
+        "Schematic changed"
+    );
+    Ok(format!("{:x}", hash.finalize()))
+}
+
 #[derive(Deserialize)]
 struct Document {
     #[serde(rename = "Metadata")]
     metadata: Metadata,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all(deserialize = "PascalCase"))]
 struct Metadata {
     name: Option<String>,
@@ -40,7 +118,7 @@ struct Metadata {
     total_blocks: Option<i64>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Dimensions {
     #[serde(alias = "X")]
     x: i32,
@@ -77,7 +155,13 @@ pub(crate) fn folder(root: &Path, id: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn scan(dir: &Path) -> Result<Vec<Schematic>> {
+fn scan(dir: &Path) -> Result<Listing> {
+    let receipts = catalog::receipts(dir)?;
+    let tracked: HashSet<_> = receipts
+        .iter()
+        .flat_map(|r| r.files.iter().map(|f| &f.name))
+        .collect();
+    let mut digests = BTreeMap::new();
     let mut files = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -91,11 +175,10 @@ fn scan(dir: &Path) -> Result<Vec<Schematic>> {
         if !info.is_file() || check(&entry.path()).is_err() {
             continue;
         }
-        let metadata = if name.to_ascii_lowercase().ends_with(".litematic") {
-            metadata(&entry.path()).ok()
-        } else {
-            None
-        };
+        let item = inspect(&entry.path(), &info, tracked.contains(&name))?;
+        if let Some(digest) = item.digest {
+            digests.insert(name.clone(), digest);
+        }
         files.push(Schematic {
             filename: name,
             size: info.len(),
@@ -104,7 +187,7 @@ fn scan(dir: &Path) -> Result<Vec<Schematic>> {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis() as u64,
-            metadata,
+            metadata: item.metadata,
         });
     }
     files.sort_by(|a, b| {
@@ -112,7 +195,20 @@ fn scan(dir: &Path) -> Result<Vec<Schematic>> {
             .cmp(&a.modified)
             .then(a.filename.cmp(&b.filename))
     });
-    Ok(files)
+    let installed = receipts
+        .into_iter()
+        .filter(|r| {
+            !r.files.is_empty()
+                && r.files
+                    .iter()
+                    .all(|f| digests.get(&f.name) == Some(&f.sha256))
+        })
+        .map(|r| (r.url, r.hash))
+        .collect();
+    Ok(Listing {
+        items: files,
+        installed,
+    })
 }
 
 fn regular_file(path: &Path) -> Result<()> {
@@ -134,8 +230,9 @@ fn copy_file(source: &Path, dir: &Path) -> Result<bool> {
         return Ok(false);
     }
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-    std::io::copy(&mut fs::File::open(source)?, &mut temp)?;
-    temp.persist_noclobber(dest)?;
+    super::library::copy_local(source, &mut temp, 512 << 20)?;
+    temp.persist_noclobber(&dest)?;
+    invalidate(&dest);
     Ok(true)
 }
 
@@ -143,7 +240,7 @@ fn copy_file(source: &Path, dir: &Path) -> Result<bool> {
 pub(crate) async fn list_schematics(
     store: State<'_, Store>,
     instance_id: String,
-) -> crate::Result<Vec<Schematic>> {
+) -> crate::Result<Listing> {
     let root = store.minecraft.clone();
     spawn_blocking(move || scan(&folder(&root, &instance_id)?))
         .await
@@ -173,10 +270,20 @@ async fn change<T: Send + 'static>(
 
 #[tauri::command]
 pub(crate) async fn import_schematic(
+    window: tauri::Window,
+    grants: State<'_, super::drops::Grants>,
     store: State<'_, Store>,
     instance_id: String,
     file_paths: Option<Vec<PathBuf>>,
 ) -> crate::Result<(usize, usize)> {
+    if let Some(paths) = &file_paths {
+        if store.lock()?.profile.prefs.instance != instance_id {
+            return Err("Profile changed".into());
+        }
+        for path in paths {
+            grants.take(window.label(), path, &instance_id, "schematic")?;
+        }
+    }
     change(&store, instance_id, move |_, dir| {
         let paths = file_paths
             .or_else(|| {
@@ -185,6 +292,13 @@ pub(crate) async fn import_schematic(
                     .pick_files()
             })
             .unwrap_or_default();
+        ensure!(paths.len() <= 1024, "Too many schematics");
+        let mut total = 0_u64;
+        for path in &paths {
+            total = total.saturating_add(path.symlink_metadata()?.len());
+            ensure!(total <= 4_u64 << 30, "Schematic import too large");
+        }
+        super::library::ensure_disk_headroom(dir, total)?;
         let mut imported = 0;
         for path in &paths {
             if copy_file(path, dir)? {
@@ -220,7 +334,9 @@ pub(crate) async fn delete_schematic(
     change(&store, instance_id, move |_, dir| {
         let path = dir.join(self::filename(&filename)?);
         regular_file(&path)?;
-        Ok(fs::remove_file(path)?)
+        fs::remove_file(&path)?;
+        invalidate(&path);
+        Ok(())
     })
     .await
 }
@@ -273,7 +389,7 @@ mod tests {
             fs::write(dir.join(name), b"bad")?;
         }
         fs::create_dir(dir.join("folder.nbt"))?;
-        let rows = scan(dir)?;
+        let rows = scan(dir)?.items;
         assert_eq!(rows.len(), 5);
         assert!(rows.iter().all(|row| row.modified > 0));
         let bad = rows
@@ -291,6 +407,20 @@ mod tests {
         let dims = data.enclosing_size.as_ref().unwrap();
         assert_eq!((dims.x, dims.y, dims.z), (12, 5, 8));
         assert_eq!(data.total_blocks, Some(127));
+        let path = dir.join("fox.LITEMATIC");
+        let again = scan(dir)?;
+        assert!(again
+            .items
+            .iter()
+            .any(|r| r.filename == "fox.LITEMATIC" && r.metadata.is_some()));
+        fs::write(&path, b"changed")?;
+        let changed = scan(dir)?;
+        assert!(changed
+            .items
+            .iter()
+            .any(|r| r.filename == "fox.LITEMATIC" && r.metadata.is_none()));
+        invalidate(&path);
+        assert!(!METADATA.lock().unwrap().contains_key(&path));
         Ok(())
     }
 
@@ -308,7 +438,7 @@ mod tests {
         let path = root.join("build.schem");
         fs::write(&path, b"first")?;
         assert!(copy_file(&path, &from)?);
-        assert!(scan(&to)?.is_empty());
+        assert!(scan(&to)?.items.is_empty());
         assert!(copy_file(&from.join("build.schem"), &to)?);
         fs::write(&path, b"second")?;
         assert!(!copy_file(&path, &to)?);

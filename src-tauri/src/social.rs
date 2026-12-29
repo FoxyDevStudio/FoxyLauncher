@@ -1,4 +1,4 @@
-use crate::{game, Preferences, Store};
+use crate::{Preferences, Store};
 use anyhow::{ensure, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -7,6 +7,7 @@ use std::{fs, path::Path, sync::Mutex, time::Duration};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use uuid::Uuid;
+pub(crate) mod connect;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Game {
@@ -48,6 +49,8 @@ struct Cache {
     revision: u64,
     friend_id: String,
     digits: u16,
+    registered: Option<bool>,
+    share_activity: bool,
     project: String,
     #[serde(rename = "refresh", skip_serializing)]
     legacy_refresh: String,
@@ -96,7 +99,6 @@ impl Cache {
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE", default)]
 struct Config {
-    bore_host: String,
     supabase_url: String,
     supabase_anon_key: String,
 }
@@ -105,59 +107,16 @@ struct Config {
 pub(crate) struct Live {
     pub game: Option<Game>,
     pub server: Option<Game>,
-    pub playit: Option<String>,
-    pub start_playit: Option<tokio::sync::oneshot::Sender<()>>,
     pub hosting: bool,
     pub exiting: bool,
     pub stop: Option<tokio::sync::oneshot::Sender<()>>,
-    pub queued: Option<(String, String)>,
-    #[cfg(windows)]
-    toast: Option<windows::UI::Notifications::ToastNotification>,
     pub error: String,
     pub port: u16,
 }
-impl Live {
-    fn queued_tag<'a>(&self, people: &'a [Friend]) -> Option<&'a str> {
-        let (id, sent) = self.queued.as_ref()?;
-        people
-            .iter()
-            .find(|p| {
-                p.friend_id == *id && p.invite.as_ref() == Some(sent) && p.relation == "friend"
-            })
-            .map(|p| p.tag.as_str())
-    }
-
-    fn public_game(&self) -> Option<&Game> {
-        self.server
-            .as_ref()
-            .filter(|g| !g.address.is_empty())
-            .or(self.game.as_ref())
-    }
-
-    fn playit_step(&self) -> Option<&'static str> {
-        if self.start_playit.is_some() {
-            return Some("manual");
-        }
-        if let Some(url) = &self.playit {
-            return Some(if url.contains("/claim/") {
-                "claim"
-            } else {
-                "setup"
-            });
-        }
-        self.server
-            .as_ref()
-            .filter(|g| g.address.is_empty())
-            .map(|_| "starting")
-    }
-
-    fn enable_playit(&mut self) -> crate::Result<()> {
-        self.start_playit
-            .take()
-            .ok_or("playit unavailable")?
-            .send(())
-            .map_err(|_| "Server offline".to_owned())
-    }
+fn public_presence(mut game: Game) -> Game {
+    game.address.clear();
+    game.server_name.clear();
+    game
 }
 
 pub(crate) struct Social {
@@ -170,9 +129,6 @@ pub(crate) struct Social {
     session: AsyncMutex<(String, i64, Option<tauri::async_runtime::JoinHandle<()>>)>,
 }
 impl Social {
-    pub fn relay(&self) -> &str {
-        &self.config.bore_host
-    }
     pub fn changed(&self, app: &AppHandle) {
         self.wake.notify_one();
         let _ = app.emit("social:changed", ());
@@ -192,76 +148,6 @@ impl Social {
         drop(cache);
         self.changed(app);
     }
-
-    pub async fn target(&self, tag: &str) -> crate::Result<(Game, Option<(String, String)>)> {
-        let c = self.cache.lock().await;
-        let friend = c
-            .people
-            .iter()
-            .find(|p| p.tag == tag && p.relation == "friend" && p.status == "in_game")
-            .ok_or("offline")?;
-        let g = friend.game.clone().ok_or("offline")?;
-        if !valid_address(&g.address, self.relay()) {
-            return Err("Invalid address".into());
-        }
-        let sent = friend.invite.as_ref().ok_or("Invite required")?;
-        let sent_at =
-            chrono::DateTime::parse_from_rfc3339(sent).map_err(|_| "Invalid invite date")?;
-        if chrono::Utc::now().signed_duration_since(sent_at) >= chrono::Duration::minutes(5) {
-            return Err("Invite expired".into());
-        }
-        Ok((g, Some((friend.friend_id.clone(), sent.clone()))))
-    }
-}
-pub(crate) fn public_ip(ip: std::net::IpAddr) -> bool {
-    let std::net::IpAddr::V4(ip) = ip else {
-        return false;
-    };
-    let [a, b, c, _] = ip.octets();
-    !ip.is_private()
-        && !ip.is_loopback()
-        && !ip.is_link_local()
-        && !ip.is_documentation()
-        && a != 0
-        && a < 224
-        && !(a == 100 && (64..128).contains(&b))
-        && !(a == 198 && matches!(b, 18 | 19))
-        && !(a == 192 && b == 0 && c == 0)
-}
-fn domain(host: &str, suffix: &str) -> bool {
-    host.strip_suffix(suffix).is_some_and(|n| {
-        n.len() <= 230
-            && n.split('.').all(|label| {
-                !label.is_empty()
-                    && label.len() <= 63
-                    && !label.starts_with('-')
-                    && !label.ends_with('-')
-                    && label
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || c == b'-')
-            })
-    })
-}
-pub(crate) fn playit_address(s: &str) -> bool {
-    let host = match s.split_once(':') {
-        Some((host, port)) if valid_port(port) => host,
-        Some(_) => return false,
-        None => s,
-    };
-    [".joinmc.link", ".ply.gg", ".playit.gg"]
-        .iter()
-        .any(|suffix| domain(host, suffix))
-}
-fn valid_port(port: &str) -> bool {
-    port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|n| n >= 1024)
-}
-fn valid_address(s: &str, relay: &str) -> bool {
-    domain(s, ".e4mc.link")
-        || playit_address(s)
-        || s.split_once(':').is_some_and(|(host, port)| {
-            (!relay.is_empty() && host == relay && valid_port(port))
-                || (port == "25565" && host.parse().is_ok_and(public_ip))
-        })
 }
 fn load_cache(dir: &Path, project: &str) -> Result<Cache> {
     let path = dir.join("friends.json");
@@ -269,18 +155,20 @@ fn load_cache(dir: &Path, project: &str) -> Result<Cache> {
     if let Some(cache) = crate::recovery::recover(
         &path,
         |bytes| {
-            let cache: Cache = serde_json::from_slice(bytes)?;
+            let mut cache: Cache = serde_json::from_slice(bytes)?;
             Uuid::parse_str(&cache.friend_id)?;
+            cache.registered.get_or_insert(!cache.project.is_empty());
             ensure!(cache.digits < 10000, "Invalid friend code");
             Ok(cache)
         },
-        false,
+        Some(protected::quarantine),
     )? {
         return Ok(cache);
     }
     let id = Uuid::new_v4();
     Ok(Cache {
         friend_id: id.to_string(),
+        registered: Some(false),
         digits: (id.as_u128() % 10000) as u16,
         // A missing cache is not a project switch. DPAPI binds the session to its project.
         project: project.to_owned(),
@@ -292,13 +180,15 @@ fn save(path: &Path, cache: &Cache) -> Result<()> {
     let mut disk = Cache {
         friend_id: cache.friend_id.clone(),
         digits: cache.digits,
+        registered: cache.registered,
+        share_activity: cache.share_activity,
         project: cache.project.clone(),
         people: cache.people.clone(),
         handled: cache.handled.clone(),
         ..Cache::default()
     };
     offline(&mut disk);
-    crate::recovery::save(&path.join("friends.json"), &serde_json::to_vec(&disk)?)
+    crate::recovery::save_if_changed(&path.join("friends.json"), &serde_json::to_vec(&disk)?)
 }
 fn code(c: &Cache, store: &Store) -> crate::Result<String> {
     Ok(format!(
@@ -363,7 +253,8 @@ mod protected {
 
     fn transform(bytes: &[u8], project: &str, encrypt: bool) -> Result<Vec<u8>> {
         ensure!(
-            !bytes.is_empty() && bytes.len() <= 64 * 1024,
+            !bytes.is_empty()
+                && (bytes.len() <= 64 * 1024 || (encrypt && project == "friends-quarantine")),
             "Invalid social credential length"
         );
         let input = blob(bytes)?;
@@ -421,6 +312,13 @@ mod protected {
         Ok(())
     }
 
+    pub(super) fn quarantine(raw: &[u8]) -> Result<Vec<u8>> {
+        if raw.is_empty() {
+            return Ok(b"empty".to_vec());
+        }
+        transform(raw, "friends-quarantine", true)
+    }
+
     pub(super) fn load(dir: &Path, project: &str) -> Result<Option<String>> {
         let path = dir.join(FILE);
         match fs::metadata(&path) {
@@ -464,6 +362,9 @@ mod protected {
 mod protected {
     use anyhow::Result;
     use std::path::Path;
+    pub(super) fn quarantine(raw: &[u8]) -> Result<Vec<u8>> {
+        Ok(format!("Invalid friends cache ({} bytes)", raw.len()).into_bytes())
+    }
     pub(super) fn store(_: &Path, _: &str, _: &str) -> Result<()> {
         anyhow::bail!("Windows social credential storage is unavailable")
     }
@@ -537,7 +438,6 @@ pub fn start(app: AppHandle) -> Result<()> {
             }
         }
     }
-    config.bore_host = std::env::var("BORE_HOST").unwrap_or(config.bore_host);
 
     config.supabase_url = std::env::var("SUPABASE_URL")
         .unwrap_or(config.supabase_url)
@@ -551,32 +451,56 @@ pub fn start(app: AppHandle) -> Result<()> {
         } else {
             ""
         };
-    let mut cache = load_cache(dir, configured_project)?;
-    offline(&mut cache);
-    protected::migrate(
-        dir,
-        &cache.project,
-        configured_project,
-        &cache.legacy_refresh,
-    )?;
-    cache.legacy_refresh.clear();
-    if !configured_project.is_empty() && cache.project != configured_project {
-        cache.project = configured_project.to_owned();
-        cache.people.clear();
-        cache.handled.clear();
-    }
-    save(dir, &cache)?;
+    let cached = (|| -> Result<Cache> {
+        let mut cache = load_cache(dir, configured_project)?;
+        offline(&mut cache);
+        protected::migrate(
+            dir,
+            &cache.project,
+            configured_project,
+            &cache.legacy_refresh,
+        )?;
+        cache.legacy_refresh.clear();
+        if !configured_project.is_empty() && cache.project != configured_project {
+            cache.project = configured_project.to_owned();
+            cache.registered = Some(false);
+            cache.share_activity = false;
+            cache.people.clear();
+            cache.handled.clear();
+        }
+        save(dir, &cache)?;
+        Ok(cache)
+    })();
+    let unavailable = cached.is_err();
+    let cache = match cached {
+        Ok(c) => c,
+        Err(_) => {
+            config = Config::default();
+            Cache::default()
+        }
+    };
     app.manage(Social {
         http: reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(12))
             .build()?,
         actions: AsyncMutex::new(()),
         config,
         cache: AsyncMutex::new(cache),
-        live: Mutex::default(),
+        live: Mutex::new(Live {
+            error: if unavailable {
+                "cache_unavailable".into()
+            } else {
+                String::new()
+            },
+            ..Live::default()
+        }),
         wake: Notify::new(),
         session: AsyncMutex::default(),
     });
+    if unavailable {
+        return Ok(());
+    }
     tauri::async_runtime::spawn(async move {
         let social = app.state::<Social>();
         loop {
@@ -631,6 +555,30 @@ async fn realtime(app: AppHandle, url: String, jwt: String) -> Result<()> {
     Ok(())
 }
 
+fn tag_taken(body: &Value) -> bool {
+    body["code"] == "PT409" && body["message"] == "tag_taken"
+}
+
+fn auth_request(
+    registered: Option<bool>,
+    refresh: Option<String>,
+) -> Result<(&'static str, Value)> {
+    match refresh {
+        Some(token) if !token.is_empty() => Ok((
+            "token?grant_type=refresh_token",
+            json!({"refresh_token":token}),
+        )),
+        None if registered == Some(false) => Ok(("signup", json!({}))),
+        _ => anyhow::bail!("identity_lost"),
+    }
+}
+
+#[derive(Deserialize)]
+struct Roster {
+    friend_id: Uuid,
+    people: Vec<Friend>,
+}
+
 async fn sync(app: &AppHandle, action: &str, target: &str, revision: u64) -> Result<()> {
     let s = app.state::<Social>();
     let store = app.state::<Store>();
@@ -644,15 +592,12 @@ async fn sync(app: &AppHandle, action: &str, target: &str, revision: u64) -> Res
     let http = &s.http;
     let mutation = action != "sync";
     let mut session = s.session.lock().await;
-    let now = chrono::Utc::now().timestamp();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
     if session.1 <= now + 60 {
-        let (route, data) = match protected::load(&store.folder, url)? {
-            Some(refresh) => (
-                "token?grant_type=refresh_token",
-                json!({"refresh_token": refresh}),
-            ),
-            None => ("signup", json!({})),
-        };
+        let (route, data) = auth_request(
+            s.cache.lock().await.registered,
+            protected::load(&store.folder, url)?,
+        )?;
         let v: Value = http
             .post(format!("{url}/auth/v1/{route}"))
             .header("apikey", key)
@@ -664,6 +609,13 @@ async fn sync(app: &AppHandle, action: &str, target: &str, revision: u64) -> Res
             .await?;
         let refresh = v["refresh_token"].as_str().context("Supabase Auth")?;
         protected::store(&store.folder, url, refresh)?;
+        {
+            let mut c = s.cache.lock().await;
+            if c.registered != Some(true) {
+                c.registered = Some(true);
+                save(&store.folder, &c)?;
+            }
+        }
         session.0 = v["access_token"].as_str().context("Supabase JWT")?.into();
         session.1 = now + v["expires_in"].as_i64().unwrap_or(3600);
         if let Some(task) = session.2.take() {
@@ -685,18 +637,15 @@ async fn sync(app: &AppHandle, action: &str, target: &str, revision: u64) -> Res
     drop(session);
     let playing = {
         let l = s.live.lock().map_err(|_| anyhow::anyhow!("social lock"))?;
-        l.public_game().cloned().map(|mut presence| {
-            // The socket visited as a guest is not ours to distribute.
-            presence.server_name.clear();
-            presence
-        })
+        l.game.clone().map(public_presence)
     };
     let body = {
         let c = s.cache.lock().await;
+        let playing = playing.filter(|_| c.share_activity);
         json!({"fid":c.friend_id,"code":code(&c,&store).map_err(anyhow::Error::msg)?,"playing":playing,"action":action,"target":target})
     };
     let response = http
-        .post(format!("{url}/rest/v1/rpc/foxy_sync"))
+        .post(format!("{url}/rest/v1/rpc/foxy_sync_v2"))
         .header("apikey", key)
         .bearer_auth(&token)
         .json(&body)
@@ -709,40 +658,28 @@ async fn sync(app: &AppHandle, action: &str, target: &str, revision: u64) -> Res
         }
     }
     if response.status() == 409 && action == "sync" {
+        ensure!(tag_taken(&response.json().await?), "Friend sync conflict");
         let mut c = s.cache.lock().await;
         if c.revision != revision {
             return Ok(());
         }
         c.digits = (c.digits + 1) % 10000;
         save(&store.folder, &c)?;
+        anyhow::bail!("Friend tag taken");
     }
-    let mut people: Vec<Friend> = response.error_for_status()?.json().await?;
+    let Roster {
+        friend_id,
+        mut people,
+    } = response.error_for_status()?.json().await?;
     let mut cache = s.cache.lock().await;
     if !cache.accept_reply(revision, mutation) {
         return Ok(());
     }
+    cache.friend_id = friend_id.to_string();
     cache.filter_invites(&mut people);
     for friend in &mut people {
-        if let Some(presence) = &mut friend.game {
-            presence.server_name.clear();
-            if friend.invite.is_none() {
-                presence.address.clear();
-            }
-        }
-    }
-    if game::window_unloaded(app) {
-        for p in &people {
-            let Some(sent) = &p.invite else { continue };
-            if !cache
-                .people
-                .iter()
-                .any(|old| old.friend_id == p.friend_id && old.invite == p.invite)
-            {
-                if let Err(err) = toast(app, p, sent) {
-                    let _ = app.emit("game:log", format!("Windows Toast: {err}"));
-                }
-            }
-        }
+        friend.game = friend.game.take().map(public_presence);
+        friend.invite = None;
     }
     cache.people = people;
     save(&store.folder, &cache)?;
@@ -760,32 +697,41 @@ pub(crate) async fn friends(
 ) -> crate::Result<Value> {
     let s = app.state::<Social>();
     let store = app.state::<Store>();
-    if action.as_deref() == Some("dismiss") {
+    if action.is_some() && s.cache.lock().await.friend_id.is_empty() {
+        return Err("cache_unavailable".into());
+    }
+    if matches!(action.as_deref(), Some("activity" | "new_identity")) {
+        let _action = s.actions.lock().await;
+        let mut c = s.cache.lock().await;
+        if action.as_deref() == Some("activity") {
+            c.share_activity = target.as_deref() == Some("on");
+        } else {
+            if c.registered != Some(true)
+                || protected::load(&store.folder, &c.project)
+                    .map_err(|e| e.to_string())?
+                    .is_some()
+            {
+                return Err("Existing session".into());
+            }
+            c.registered = Some(false);
+            c.friend_id = Uuid::new_v4().to_string();
+            c.people.clear();
+            c.handled.clear();
+            c.share_activity = false;
+        }
+        c.begin_sync();
+        save(&store.folder, &c).map_err(|e| e.to_string())?;
+        s.wake.notify_one();
+    } else if action.as_deref() == Some("dismiss") {
         let (id, sent) = target
             .as_deref()
             .and_then(|t| t.split_once('|'))
             .ok_or("Invalid invite")?;
         s.acknowledge(&app, id, sent).await;
-    } else if action.as_deref() == Some("start_playit") {
-        s.live.lock().map_err(|_| "social lock")?.enable_playit()?;
-        s.changed(&app);
-    } else if action.as_deref() == Some("playit") {
-        let url = s
-            .live
-            .lock()
-            .map_err(|_| "social lock")?
-            .playit
-            .clone()
-            .ok_or("playit unavailable")?;
-        let root = std::env::var_os("SystemRoot").ok_or("Windows unavailable")?;
-        std::process::Command::new(std::path::PathBuf::from(root).join("explorer.exe"))
-            .arg(url)
-            .spawn()
-            .map_err(|e| e.to_string())?;
     } else if let Some(action) = action {
         if !matches!(
             action.as_str(),
-            "sync" | "request" | "accept" | "reject" | "cancel" | "invite" | "remove"
+            "sync" | "request" | "accept" | "reject" | "cancel" | "remove"
         ) {
             return Err("Unknown social action".into());
         }
@@ -804,9 +750,8 @@ pub(crate) async fn friends(
     let l = s.live.lock().map_err(|_| "social lock")?;
     Ok(
         json!({"tag":code(&c,&store)?,"friend_id":c.friend_id,"people":c.people,"error":l.error,
-            "playit":l.playit_step(),"queued":l.queued_tag(&c.people),"hosting":l.hosting,
-            "local_ready":l.port != 0 && l.server.as_ref().is_some_and(|g| g.address.is_empty()),
-            "host":l.public_game().filter(|g|!g.address.is_empty())}),
+            "hosting":l.hosting,"share_activity":c.share_activity,
+            "local_ready":l.hosting && l.port != 0 && l.server.as_ref().is_some_and(|g| g.address.is_empty())}),
     )
 }
 
@@ -825,91 +770,18 @@ pub(crate) fn defer_exit(app: &AppHandle) -> bool {
     true
 }
 
-#[cfg(windows)]
-fn toast(app: &AppHandle, friend: &Friend, sent: &str) -> Result<()> {
-    use windows::{
-        core::{IInspectable, HSTRING},
-        Data::Xml::Dom::XmlDocument,
-        Foundation::TypedEventHandler,
-        UI::Notifications::{ToastNotification, ToastNotificationManager},
-    };
-    let ru = matches!(
-        app.state::<Store>()
-            .lock()
-            .map_err(anyhow::Error::msg)?
-            .profile
-            .prefs
-            .language,
-        crate::Language::Ru
-    );
-    let (title, join) = if ru {
-        (
-            "зовёт в мир. Нажмите, чтобы присоединиться после выхода из игры.",
-            "Присоединиться",
-        )
-    } else {
-        ("invited you. Click to join after exiting the game.", "Join")
-    };
-    let doc = XmlDocument::new()?;
-    let tag = &friend.tag;
-    doc.LoadXml(&HSTRING::from(format!(r#"<toast launch="join"><visual><binding template="ToastGeneric"><text>FoxyLauncher</text><text>{tag} {title}</text></binding></visual><actions><action content="{join}" arguments="join" activationType="foreground"/></actions></toast>"#)))?;
-    let notification = ToastNotification::CreateToastNotification(&doc)?;
-    notification.SetTag(&HSTRING::from("FoxyInvite"))?;
-    let handle = app.clone();
-    let invite = (friend.friend_id.clone(), sent.to_owned());
-    notification.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
-        move |_, _| {
-            // The banner and its only button both mean "join".
-            handle.state::<Social>().update(&handle, |s| {
-                s.queued = Some(invite.clone());
-            });
-            Ok(())
-        },
-    ))?;
-    let app_id = &app.config().identifier;
-    let registration = windows_registry::CURRENT_USER
-        .create(format!(r"Software\Classes\AppUserModelId\{app_id}"))?;
-    registration.set_string("DisplayName", "FoxyLauncher")?;
-    let id = HSTRING::from(app_id);
-    ToastNotificationManager::CreateToastNotifierWithId(&id)?.Show(&notification)?;
-    // Keep the in-process activation handler alive while WebView2 is gone.
-    app.state::<Social>()
-        .live
-        .lock()
-        .map_err(|_| anyhow::anyhow!("social lock"))?
-        .toast = Some(notification);
-    Ok(())
-}
-#[cfg(not(windows))]
-fn toast(_: &AppHandle, _: &Friend, _: &str) -> Result<()> {
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn local_server_requires_explicit_playit_request() {
-        let (tx, mut rx) = tokio::sync::oneshot::channel();
-        let mut live = Live {
-            server: Some(Game::default()),
-            start_playit: Some(tx),
-            ..Live::default()
-        };
-        assert_eq!(live.playit_step(), Some("manual"));
-        assert!(live.public_game().is_none());
-        assert_eq!(
-            rx.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-        );
-        live.enable_playit().unwrap();
-        assert!(rx.try_recv().is_ok());
-        assert!(live.enable_playit().is_err());
-        assert_eq!(live.playit_step(), Some("starting"));
-        live.playit = Some("https://playit.gg/claim/example".into());
-        assert_eq!(live.playit_step(), Some("claim"));
-        assert!(live.public_game().is_none());
+    fn local_server_has_no_publishable_address() {
+        let game = public_presence(Game {
+            address: "127.0.0.1:41017".into(),
+            server_name: "private".into(),
+            ..Game::default()
+        });
+        assert!(game.address.is_empty() && game.server_name.is_empty());
     }
     #[test]
     fn trusted_endpoints() {
@@ -917,31 +789,18 @@ mod tests {
         assert!(!valid_project("https://user@example.com"));
         assert!(!valid_project("https://example.com/path"));
         assert!(!valid_project("http://example.com"));
-        assert!(valid_address("relay.example:41017", "relay.example"));
-        assert!(!valid_address("relay.example:41017", ""));
     }
     #[test]
     fn join_targets() {
-        for s in [
-            "8.8.8.8:25565",
-            "fox.joinmc.link",
+        let mut data = Game::default();
+        for value in [
+            "example.invalid",
+            "192.168.0.2:25565",
             "fox.ply.gg:12345",
-            "pink-fox.eu.e4mc.link",
-        ] {
-            assert!(valid_address(s, ""))
-        }
-        for s in [
-            "localhost:22",
-            "bore.pub:2048",
-            "fox.ply.gg:0",
-            "10.0.0.2:25565",
-            "100.64.1.1:25565",
-            "8.8.8.8:22",
-            "x.e4mc.link.evil",
-            "--server foo.e4mc.link",
             "127.0.0.1",
         ] {
-            assert!(!valid_address(s, ""))
+            data.address = value.into();
+            assert!(public_presence(data.clone()).address.is_empty());
         }
     }
     #[test]
@@ -957,11 +816,6 @@ mod tests {
         let mut other = friend.clone();
         other.friend_id = "2".into();
         let mut people = vec![friend, other];
-        let live = Live {
-            queued: Some(("1".into(), "first".into())),
-            ..Live::default()
-        };
-        assert_eq!(live.queued_tag(&people), Some("Fox#0001"));
         let mut cache = Cache {
             people: people.clone(),
             ..Cache::default()
@@ -971,12 +825,10 @@ mod tests {
         let mut restored: Cache = serde_json::from_slice(&serde_json::to_vec(&cache)?)?;
         offline(&mut restored);
         restored.filter_invites(&mut people);
-        assert_eq!(live.queued_tag(&people), None);
         assert!(people[0].invite.is_none() && people[0].game.is_some());
         assert_eq!(people[1].invite.as_deref(), Some("first"));
         people[0].invite = Some("second".into());
         restored.filter_invites(&mut people);
-        assert_eq!(live.queued_tag(&people), None);
         assert_eq!(people[0].invite.as_deref(), Some("second"));
         Ok(())
     }
@@ -1032,6 +884,53 @@ mod tests {
     }
 
     #[test]
+    fn existing_identity_cannot_be_reregistered_silently() -> Result<()> {
+        assert!(auth_request(Some(true), None).is_err());
+        assert!(auth_request(None, None).is_err());
+        assert_eq!(auth_request(Some(false), None)?.0, "signup");
+        assert_eq!(
+            auth_request(Some(false), Some("synthetic".into()))?.0,
+            "token?grant_type=refresh_token"
+        );
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("friends.json");
+        fs::write(
+            &path,
+            serde_json::to_vec(
+                &json!({"friend_id":Uuid::new_v4(),"project":"https://test.invalid","digits":42}),
+            )?,
+        )?;
+        assert_eq!(
+            load_cache(dir.path(), "https://test.invalid")?.registered,
+            Some(true)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn quarantine_contains_no_plaintext_and_conflict_is_specific() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let marker = b"fixture_refresh_only";
+        for name in ["friends.json", "friends.json.bak"] {
+            fs::write(
+                dir.path().join(name),
+                br#"{"refresh":"fixture_refresh_only","#,
+            )?;
+        }
+        let c = load_cache(dir.path(), "https://test.invalid")?;
+        assert!(!c.share_activity);
+        save(dir.path(), &c)?;
+        for entry in fs::read_dir(dir.path())? {
+            let bytes = fs::read(entry?.path())?;
+            assert!(!bytes.windows(marker.len()).any(|w| w == marker));
+        }
+        assert!(tag_taken(&json!({"code":"PT409","message":"tag_taken"})));
+        assert!(!tag_taken(&json!({"code":"23505","message":"tag_taken"})));
+        assert!(!tag_taken(&json!({"code":"PT409","message":"other"})));
+        Ok(())
+    }
+
+    #[test]
     fn damaged_cache_is_backed_up_and_rebuilt_once() -> Result<()> {
         for bytes in [&[0_u8; 169][..], b"", br#"{"people":["#] {
             let dir = tempfile::tempdir()?;
@@ -1047,7 +946,7 @@ mod tests {
                 .file_name()
                 .to_string_lossy()
                 .starts_with("friends.corrupt-"));
-            assert_eq!(fs::read(backup.path())?, bytes);
+            assert_ne!(fs::read(backup.path())?, bytes);
             save(path, &cache)?;
             assert_eq!(load_cache(path, project)?.friend_id, cache.friend_id);
             assert_eq!(fs::read_dir(path)?.count(), 3);
@@ -1069,7 +968,7 @@ mod tests {
 
     #[test]
     fn offline_keeps_contacts_only() -> Result<()> {
-        let c = Cache {
+        let mut c = Cache {
             people: vec![Friend {
                 tag: "Fox#0001".into(),
                 friend_id: "1".into(),
@@ -1082,9 +981,25 @@ mod tests {
         };
         let dir = tempfile::tempdir()?;
         save(dir.path(), &c)?;
-        let c: Cache = serde_json::from_slice(&fs::read(dir.path().join("friends.json"))?)?;
-        assert_eq!(c.people[0].status, "offline");
-        assert!(c.people[0].invite.is_none() && c.people[0].game.is_none());
+        let path = dir.path().join("friends.json");
+        let disk: Cache = serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(disk.people[0].status, "offline");
+        assert!(disk.people[0].invite.is_none() && disk.people[0].game.is_none());
+        assert!(c.people[0].invite.is_some() && c.people[0].game.is_some());
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        fs::File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(past)?;
+        let before = path.metadata()?.modified()?;
+        c.people[0].status = "online".into();
+        c.people[0].invite = None;
+        save(dir.path(), &c)?;
+        assert_eq!(path.metadata()?.modified()?, before);
+        c.people[0].tag = "Fox#0002".into();
+        save(dir.path(), &c)?;
+        let changed: Cache = serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(changed.people[0].tag, "Fox#0002");
         Ok(())
     }
 }

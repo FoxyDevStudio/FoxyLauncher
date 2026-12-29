@@ -145,7 +145,7 @@ fn whitelist(dir: &Path, names: &[String]) -> Result<()> {
     Ok(())
 }
 async fn prepare(root: &Path, dir: &Path, p: &Preferences) -> Result<tokio::process::Command> {
-    mods::check_no_public_tunnel(root, p)?;
+    mods::check_no_public_tunnel(root, p).await?;
     let http = download::client()?;
     let entry = install::versions(root, false)
         .await?

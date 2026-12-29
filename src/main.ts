@@ -17,6 +17,7 @@ import { SkinEditor } from "./editor";
 import { skinPanel, toggle } from "./skinPanel";
 import { grass, head } from "./tiles";
 import { friendsPanel, initFriends } from "./friends";
+import { resetConnect } from "./connect";
 import { MascotReactions, type Reaction } from "./mascotReactions";
 import { Grove } from "./grove";
 import { showModel } from "./schematicPreview";
@@ -56,6 +57,7 @@ let error: Key | null = null,
 let editor: SkinEditor | undefined;
 let editorTemplate: HTMLImageElement | undefined;
 let instances: api.Instance[] = [];
+let booting = true;
 let managing = false;
 let creating: api.Instance | undefined;
 let applied = false;
@@ -287,10 +289,10 @@ function sceneText() {
 }
 
 function activeJob() {
-  return updating || managing || modBusy || choosing || !!installing || launchLock || ["downloading", "starting", "launching"].includes(status.stage);
+  return booting || updating || managing || modBusy || choosing || !!installing || launchLock || ["downloading", "starting", "launching"].includes(status.stage);
 }
 
-let streak: Streak;
+let streak: Streak = { streakCount: 0, bestStreak: 0, lastDay: 0, unlockedRewards: [], activeCosmetics: [] };
 let equipping = false;
 let miniTab = false;
 let choice: Choice = 0;
@@ -586,6 +588,11 @@ function downloadLabel() {
   return tr(status.percent >= 96 && !modBusy && profile.prefs.loader==="vanilla" ? "downloadingJava" : "downloading") + " · " + status.percent + "%";
 }
 
+function missingSelection() {
+  const p = profile.prefs;
+  return p.instance ? !instances.some(item => item.id === p.instance) :
+    p.loader === "local" && !locals.some(([id]) => id === p.build);
+}
 function dock() {
   const p=profile.prefs;
   const v = creating?.game_version ?? p.version;
@@ -593,9 +600,11 @@ function dock() {
   const pack=profile.packs.find(a=>a.id===p.pack);
   const instance=creating ?? instances.find(a=>a.id===p.instance);
   const installed = !creating && (p.loader==="local" || profile.installed.includes(profileId(p)));
-  const busy = activeJob();
+  const missing = !booting && !creating && missingSelection();
+  const busy = activeJob() || missing;
   const progress = status.stage === "downloading";
-  const text = installing ? tr("downloadingJava") + " " + installing :
+  const text = booting ? tr("working") : missing ? tr("missingSelection") :
+    installing ? tr("downloadingJava") + " " + installing :
     progress ? downloadLabel() :
     tr(status.stage === "ready" || status.stage === "idle" ? (installed ? "idle" : "canInstall") : status.stage);
   const name = instance?.name ?? pack?.name ?? (loader==="local" ? p.build : v);
@@ -713,6 +722,7 @@ function importJar(){
 let builds:string[] = [], choosing = false, modBusy = false;
 let section: api.ProjectType | "localMods" | "schematics" = "mod";
 let schematics: api.Schematic[] = [];
+let installedBuilds: [string,string][] = [];
 let needsLitematica = false, schematicNote = "";
 let showCatalog=true, buildTerm="", buildQuery="", buildCategory="all", buildPage=0;
 let buildResults:api.CatalogPage|undefined;
@@ -730,7 +740,7 @@ let removing = "", noBuild = "";
 
 function tooOldForNeo(version:string){
   const match=/^1\.(\d+)(?:\.(\d+))?$/.exec(version);
-  return match && (Number(match[1])<20 || Number(match[1])===20 && !Number(match[2]));
+  return !!match && (Number(match[1])<20 || Number(match[1])===20 && !Number(match[2]));
 }
 function loaderBar() {
   const p = profile.prefs, busy = activeJob() ? "disabled" : "";
@@ -797,7 +807,7 @@ async function loadMods(notice: api.IrisStatus | null = null){
   removing="";
   hits=[]; files=[]; total=0;
   zipFiles=[]; suggestions=[]; presetReport=null; offline=false; irisNotice=notice;
-  schematics=[]; needsLitematica=false; schematicNote="";
+  schematics=[]; installedBuilds=[]; needsLitematica=false; schematicNote="";
   paint();
   try {
     await saving;
@@ -805,9 +815,10 @@ async function loadMods(notice: api.IrisStatus | null = null){
     if(section==="schematics"){
       if(api.desktop && showCatalog && !buildResults && !searchingBuilds) void searchBuilds();
       if(!api.desktop || !p.instance) return;
-      const items=await api.listSchematics(p.instance);
+      const {items,installed}=await api.listSchematics(p.instance);
       if(seq!==request) return;
       schematics=items;
+      installedBuilds=installed;
       if(items.length){
         const installed=await api.checkLitematica(p.instance);
         if(seq===request) needsLitematica=!installed.litematica || !installed.malilib;
@@ -889,8 +900,15 @@ function auditBar() {
     </details>`:""}</div>`;
 }
 
+function confirmModLookup() {
+  return confirm(profile.prefs.language==="ru"
+    ? "Для проверки совместимости FoxyLauncher отправит в Modrinth отпечатки модов (SHA-1). Файлы и пути останутся на компьютере. Продолжить?"
+    : "FoxyLauncher will send mod fingerprints (SHA-1) to Modrinth for compatibility checks. Files and paths stay on this computer. Continue?");
+}
+
 async function auditMods() {
   if(activeJob() || !modded(profile.prefs.loader)) return;
+  if(!confirmModLookup()) return;
   auditing = modBusy = true;
   error = null;
   lastAudit = undefined;
@@ -1023,6 +1041,13 @@ function zipList(disabled:string) {
   </section>`;
 }
 
+function cancelBuildSearch(){
+  if(!searchingBuilds) return;
+  buildRequest++;
+  searchingBuilds=false;
+  void api.cancelBuildSearch().catch(e=>log("error",String(e)));
+}
+
 async function searchBuilds(page=0, speak=false){
   const seq=++buildRequest;
   if(!page) buildQuery=buildTerm.trim();
@@ -1037,7 +1062,7 @@ async function searchBuilds(page=0, speak=false){
     const results=await api.searchBuilds(buildQuery,buildCategory,page);
     if(seq===buildRequest) buildResults=results;
   }catch(e){
-    if(seq===buildRequest) log("error",String(e));
+    if(seq===buildRequest && String(e)!=="search_cancelled") log("error",String(e));
   }finally{
     if(seq===buildRequest){
       searchingBuilds=false;
@@ -1060,20 +1085,22 @@ function schematicPanel(disabled:string){
   const note=schematicNote?`<output class="schematic-note" role="status">${esc(schematicNote)}</output>`:"";
   if(!showCatalog) return tabs+note+banner+localSchematics(disabled);
 
-  const local=new Set(schematics.map(s=>s.filename.toLowerCase()));
+  const localNames = new Set(schematics.map(s=>s.filename.toLowerCase()));
   const cards=buildResults?.hits.map((build,i)=>{
-    const installed=build.files.every(name=>local.has(name.toLowerCase()));
+    const installed=installedBuilds.some(([url,hash])=>url===build.url && hash===build.hash);
+    const duplicate = !installed && build.files.find(name=>localNames.has(name.toLowerCase()));
     const format=build.filename.slice(build.filename.lastIndexOf(".")).toLowerCase();
     const progress=downloadingBuild===build.url;
     return `<article class="build-card">
       <div class="build-cover">
         <img src="${esc(build.preview)}" alt="${esc(build.title)}" loading="lazy" referrerpolicy="no-referrer">
-        <span>${esc(format)}${format===".zip"?" · "+build.files.length:""}</span>
+        <span>${esc(format)}${format===".zip" && build.files.length?" · "+build.files.length:""}</span>
+        ${duplicate?`<span class="same-name" title="${esc(duplicate)}">${tr("sameSchematicName")}</span>`:""}
       </div>
       <div class="build-info"><strong title="${esc(build.title)}">${esc(build.title)}</strong>
         <small title="${esc(build.author)}">${esc(build.author)}</small>
         <div class="build-actions">
-          ${build.files.some(hasPaletteFormat)?`<button class="mint-action" data-build-materials="${i}">${icon("box")}${tr("inspectBuild")}</button>`:""}
+          ${!build.files.length || build.files.some(hasPaletteFormat)?`<button class="mint-action" data-build-materials="${i}">${icon("box")}${tr("inspectBuild")}</button>`:""}
           <button data-install-build="${i}" ${installed||loading?"disabled":disabled}>
             ${installed?tr("buildInstalled")+icon("check"):progress?tr("working"):icon("download")+tr("install")}
           </button>
@@ -1148,8 +1175,16 @@ async function changeSchematic(action:"import"|"install"|"delete"|"copy"|api.Cat
   try {
     await saving;
     if(typeof action==="object"){
-      const result=await api.installBuild(id,action);
+      let result;
+      try {
+        result=await api.installBuild(id,action);
+      } catch(e) {
+        if(String(e)!=="schematic_exists") throw e;
+        if(await askChoice(action.title,tr("differentSchematic"),[["copy",tr("keepBoth")]])!=="copy") return;
+        result=await api.installBuild(id,action,true);
+      }
       missingMods=result.needs_litematica;
+      if(result.renamed.length) note=tr("savedAs")+" — "+result.renamed.join(", ");
       react("buildDownloaded",true);
     } else if(action==="import"){
       const [count,skipped]=await api.importSchematic(id,paths);
@@ -1183,10 +1218,27 @@ function hasPaletteFormat(filename:string) {
   return /\.(litematic|schem|schematic)$/i.test(filename);
 }
 
-function catalogMaterials(index:number) {
+async function catalogMaterials(index:number) {
   const build=buildResults?.hits[index];
   if(!build) return;
+  if(!build.files.length) {
+    const loadingDialog=dialog(build.title,'<p data-archive role="status">'+tr("working")+'</p>');
+    const message=loadingDialog.querySelector<HTMLElement>("[data-archive]")!;
+    try {
+      build.files=await api.catalogMembers(build);
+    } catch(e) {
+      log("error", String(e));
+      message.textContent=tr("previewError");
+      return;
+    }
+    if(!loadingDialog.open || !message.isConnected) return;
+    if(buildResults?.hits[index] === build) paint();
+  }
   const files=build.files.filter(hasPaletteFormat);
+  if(!files.length) {
+    dialog(build.title,"<p>"+tr("noBlockPreview")+"</p>");
+    return;
+  }
   if(files.length===1) return void materialDialog(files[0],build);
   const modal=dialog(build.title,files.map((name,i)=>
     `<button class="material-file" data-file="${i}">${icon("box")}${esc(name)}</button>`).join(""));
@@ -1199,9 +1251,8 @@ let disposeModel:(()=>void)|undefined;
 async function materialDialog(filename:string,build?:api.CatalogBuild) {
   const modal=dialog(tr("inspectTitle"),`<div id="materials" role="status">${esc(build?.title||filename)} · ${tr("working")}</div>`,"materials-dialog");
   const body=q("#materials");
-  const local=schematics.find(s=>s.filename.toLowerCase()===filename.toLowerCase());
-  const request=build && !local ? api.previewCatalogSchematic(build.url,filename)
-    : api.getSchematicMaterials(profile.prefs.instance,local?.filename??filename);
+  const request=build ? api.previewCatalogSchematic(build,filename)
+    : api.getSchematicMaterials(profile.prefs.instance,filename);
   const data=await request.catch(error=>{
     body.textContent=["preview_download","catalog_expired"].includes(String(error))?tr("previewError"):tr("materialError");
     return null;
@@ -1342,7 +1393,7 @@ function modPanel(){
   return controls+(local ? "" : `<form id="mod-search" class="search" autocomplete="off">${icon("search")}
     <input id="mod-term" maxlength="128" aria-label="${tr(placeholder)}" placeholder="${tr(placeholder)}" value="${esc(query)}" ${presetProgress?"disabled":""}><button ${presetProgress?"disabled":""}>${tr("find")}</button></form>`) +
     (section==="modpack" ? `<small class="pack-note">${tr("newProfile")}</small>` : "") +
-    `<div class="mod-list">${local?auditBar():""}${filters}${rows||`<p>${results}</p>`}</div>` +
+    `<div class="mod-list" ${local?'id="local-mods"':""}>${local?auditBar():""}${filters}${rows||`<p>${results}</p>`}</div>` +
     pagination(local);
 }
 
@@ -1439,14 +1490,15 @@ async function installJava(major: number) {
 }
 
 function javaPanel() {
+  const ru = profile.prefs.language==="ru";
   return `<p>${tr("auto")}</p>
     <h3>${tr("found")}<button id="refresh" title="${tr("refresh")}" ${!api.desktop || scanning || installing ? "disabled" : ""}>${icon("refresh-cw")}</button></h3>
-    ${scanning ? tr("scanning") : runtimes?.map(([major,path,portable]) =>
-      `<div class="runtime"><b>Java ${major} · ${tr(portable ? "portable" : "system")}</b><small>${esc(path)}</small></div>`).join("") ||
+    ${scanning ? tr("scanning") : runtimes?.map(([major,path,portable,trusted]) =>
+      `<div class="runtime"><b>Java ${major} · ${tr(portable ? "portable" : "system")} ${trusted ? "✓" : ""}</b><small>${esc(path)}</small>${trusted?"":`<button data-trust-java="${esc(path)}" ${activeJob()?"disabled":""}>${ru?"Доверять":"Trust"}</button>`}</div>`).join("") ||
       `<p>${tr(api.desktop ? "empty" : "desktopOnly")}</p>`}
     <h3>Eclipse Temurin · x64</h3>
     ${[8,17,21,25].map(major => {
-      const found = runtimes?.some(([m,,portable]) => m === major && portable);
+      const found = runtimes?.some(([m,,portable,trusted]) => m === major && portable && trusted);
       return `<button class="item" data-java="${major}" ${!api.desktop || activeJob() || scanning || found ? "disabled" : ""}>
         ${icon("coffee")}<b>Temurin ${major}</b><small>${tr(installing === major ? "loading" : found ? "installed" : "install")}</small>
         ${icon(found ? "check" : "download")}</button>`;
@@ -1456,6 +1508,7 @@ function javaPanel() {
 let hasBackground = false;
 let customUrl = "";
 let loadingBackground = false;
+let backgroundRequest = 0;
 
 function backgroundControls() {
   const {background, dimming} = profile.prefs;
@@ -1476,7 +1529,8 @@ function backgroundControls() {
 }
 
 function applyBackground() {
-  const {background, dimming} = profile.prefs;
+  const {background: selected, dimming} = profile.prefs;
+  const background = selected === "custom" && !customUrl ? "forest" : selected;
   const layer = q("#wallpaper");
   layer.dataset.sky = background;
   layer.style.backgroundImage = background === "custom" ? `url("${customUrl}")` : "";
@@ -1485,6 +1539,7 @@ function applyBackground() {
 }
 
 async function loadBackground(pick: boolean) {
+  const request = ++backgroundRequest;
   const bytes = await api.backgroundImage(pick);
   if (!bytes.byteLength) return false;
   const url = URL.createObjectURL(new Blob([bytes]));
@@ -1495,6 +1550,10 @@ async function loadBackground(pick: boolean) {
   } catch (e) {
     URL.revokeObjectURL(url);
     throw e;
+  }
+  if (request !== backgroundRequest) {
+    URL.revokeObjectURL(url);
+    return false;
   }
   if (customUrl) URL.revokeObjectURL(customUrl);
   customUrl = url;
@@ -1704,8 +1763,41 @@ function enterList() {
 }
 
 let renderedTab: Tab = "home";
+let modView = { key: "", scroll: 0, open: false, focus: "" };
+function localModKey() {
+  if (tab !== "mods" || section !== "localMods") return "";
+  const p = profile.prefs;
+  return JSON.stringify([p.gameDir, p.instance, p.pack, profileId(p)]);
+}
+
+function saveModView() {
+  const key = localModKey();
+  if (key !== modView.key) {
+    modView = { key, scroll: 0, open: false, focus: "" };
+    return;
+  }
+  if (!key) return;
+  const list = q("#local-mods");
+  if (!list) return;
+  if (list.querySelector(".project")) modView.scroll = list.scrollTop;
+  modView.open = !!list.querySelector("details[open]");
+  const focus = document.activeElement;
+  if (focus instanceof HTMLElement && focus !== document.body) {
+    modView.focus = list.contains(focus) ? focus.dataset.toggle ?? "" : "";
+  }
+}
+
+function restoreModFocus() {
+  if (!modView.focus || document.activeElement !== document.body || activeJob() || loading) return;
+  const name = toggledMod || modView.focus;
+  q(`#local-mods [data-toggle="${CSS.escape(name)}"]`)?.focus({preventScroll:true});
+  modView.focus = "";
+}
+
 function paint() {
+  saveModView();
   const changed = renderedTab !== tab;
+  if (changed && renderedTab === "friends") resetConnect();
   const controls = "nav [aria-current],button[aria-pressed=true]:not(.item)";
   const selected = new Set(Array.from(document.querySelectorAll<HTMLElement>(controls), b => JSON.stringify(b.dataset)));
   renderedTab = tab;
@@ -1735,8 +1827,14 @@ function paint() {
   if (instanceScroll && tab==="packs") q(".instances .instance-list").scrollTop = instanceScroll;
   if (versionsScroll && tab==="packs") q("#versions").scrollTop=versionsScroll;
   if (buildsScroll && q("#build-results")) q("#build-results").scrollTop=buildsScroll;
+  if (modView.key) {
+    const report = q<HTMLDetailsElement>("#local-mods details");
+    if (report) report.open = modView.open;
+    const list = q("#local-mods");
+    if (list && modView.scroll) list.scrollTop = modView.scroll;
+  }
   for(const image of inner.querySelectorAll<HTMLImageElement>(".build-card img")){
-    image.onerror=()=>image.closest(".build-card")?.remove();
+    image.onerror=()=>image.remove();
   }
   placePills(inner, pills);
   placePills(tools, languagePill);
@@ -1784,6 +1882,7 @@ function paint() {
     replacement?.focus({preventScroll:true});
     if(selection && replacement instanceof HTMLInputElement) replacement.setSelectionRange(...selection);
   }
+  restoreModFocus();
 }
 function bindSettings() {
   const form = q<HTMLFormElement>("#prefs");
@@ -1954,6 +2053,7 @@ async function manageAccount(action:api.AccountAction,id:string,name="") {
     await saving;
     const previousNickname=profile.prefs.nickname;
     await api.accountAction(action,id,name);
+    resetConnect();
     profile=(await api.snapshot()).profile;
     const movement = menu?.isConnected && modal.open ? moveMenuPill(menu,id) : undefined;
     if (old!==profile.skin || (previousNickname!==profile.prefs.nickname && action!=="rename")) {
@@ -2022,6 +2122,7 @@ function migrationDialog(id:string) {
     e.preventDefault();
     if(activeJob() || submit.disabled) return;
     const confirmed = preview;
+    if (!confirmed && !confirmModLookup()) return;
     managing = true;
     submit.disabled = game.disabled = loader.disabled = asCopy.disabled = true;
     submit.textContent = tr(confirmed?"migrating":"auditing");
@@ -2399,6 +2500,7 @@ function showEditor() {
 
 function navigate(next: Tab) {
   if (next !== tab) {
+    if (tab === "mods") cancelBuildSearch();
     if (tab === "coats" && sceneState === "ok") {
       grove?.cosmetics(streak.activeCosmetics, foxCoat(streak), petCoat(streak));
       if (next !== "skins") grove?.skin(texture, profile.prefs.arms, reducedMotion.matches);
@@ -2524,15 +2626,41 @@ document.addEventListener("keydown", e => {
   }
 });
 
+function paintLaunchState() {
+  const list = q("#local-mods");
+  if (!list || modView.key !== localModKey() || loading || modBusy || error || q("#panel > .inner > .err")) {
+    paint();
+    return;
+  }
+  const busy = activeJob();
+  q<HTMLButtonElement>("#account").disabled = busy || skinBusy;
+  if (!profile.prefs.instance) {
+    for (const button of document.querySelectorAll<HTMLButtonElement>("#panel [data-loader]"))
+      button.disabled = busy || (button.dataset.loader === "neoforge" && tooOldForNeo(profile.prefs.version));
+    const build = q<HTMLSelectElement>("#build"), pack = q<HTMLSelectElement>("#pack");
+    if (build) build.disabled = busy || !!profile.prefs.pack;
+    if (pack) pack.disabled = busy;
+  }
+  if (list.querySelector<HTMLButtonElement>("[data-audit]")?.disabled !== busy) {
+    saveModView();
+    for (const control of list.querySelectorAll<HTMLButtonElement>("[data-audit],[data-toggle],[data-remove],[data-delete]"))
+      control.disabled = busy;
+    restoreModFocus();
+  }
+  dock();
+  renderCrash();
+  renderUpdate();
+}
+
 async function launch(friend?:string,world=false) {
-  if (activeJob()) return;
+  if (activeJob() || missingSelection()) return;
   if (!validNick()) {
     problem(Error("invalid_profile"));
     return;
   }
   launchLock = true;
   error = null;
-  paint();
+  paintLaunchState();
   let confirmed: api.ModConflict | undefined;
   try {
     await persist();
@@ -2551,7 +2679,7 @@ async function launch(friend?:string,world=false) {
   } finally {
     launchLock = false;
     grove?.limitGameFps(false);
-    paint();
+    paintLaunchState();
     if (confirmed && tab === "mods") void loadMods();
   }
 }
@@ -2592,7 +2720,7 @@ function updateStatus(next: Status) {
     react(next.diagnosis?.kind ?? "crash");
     grove?.mood("sad");
   }
-  paint();
+  paintLaunchState();
 }
 document.addEventListener("click", (e) => {
   const target=e.target as Element;
@@ -2607,6 +2735,7 @@ document.addEventListener("click", (e) => {
   else if (b.hasAttribute("data-audit")) void auditMods();
   else if (b.dataset.schematics){
     showCatalog=b.dataset.schematics==="catalog";
+    if(!showCatalog) cancelBuildSearch();
     schematicNote="";
     if(showCatalog && !buildResults && !searchingBuilds) void searchBuilds();
     else paint();
@@ -2626,7 +2755,7 @@ document.addEventListener("click", (e) => {
   else if (b.id==="schematic-refresh") void loadMods();
   else if (b.id==="litematica-install") void changeSchematic("install");
   else if (b.dataset.materials) void materialDialog(b.dataset.materials);
-  else if (b.dataset.buildMaterials) catalogMaterials(Number(b.dataset.buildMaterials));
+  else if (b.dataset.buildMaterials) void catalogMaterials(Number(b.dataset.buildMaterials));
   else if (b.dataset.schematicCopy) schematicDialog(b.dataset.schematicCopy,false);
   else if (b.dataset.schematicDelete) schematicDialog(b.dataset.schematicDelete,true);
   else if (b.dataset.migrate) migrationDialog(b.dataset.migrate);
@@ -2671,6 +2800,7 @@ document.addEventListener("click", (e) => {
   } else if(b.dataset.loader) void selectLoader(b.dataset.loader as api.Loader);
   else if(b.dataset.section){
     section=b.dataset.section as typeof section;
+    if(section!=="schematics") cancelBuildSearch();
     if(section==="schematics") showCatalog=true;
     if (section !== "localMods" && section !== "schematics") react("catalog");
     query="";offset=0;void loadMods();
@@ -2703,7 +2833,8 @@ document.addEventListener("click", (e) => {
     kind = b.dataset.kind as typeof kind;
     if(kind==="local")void rescan().catch(problem);
     paint();
-  } else if (b.dataset.java) void installJava(Number(b.dataset.java));
+  } else if (b.dataset.trustJava) void api.trustJava(b.dataset.trustJava).then(scanJava).catch(problem);
+  else if (b.dataset.java) void installJava(Number(b.dataset.java));
   else if (b.id === "refresh") void scanJava();
   else if (b.id === "account") void accountMenu().catch(problem);
   else if (b.id === "fullscreen") void toggleFullscreen();
@@ -2824,7 +2955,9 @@ async function importDropped(path: string) {
   } else if (preview.kind === "mod") {
     hint += ru ? " Устанавливайте только проверенные моды. Они могут выполнять код при запуске игры." :
       " Only install trusted mods. They can run code when the game starts.";
-    choices = [["mod",ru ? "Добавить мод" : "Add mod"]];
+    hint += ru ? " Для распознавания отправим в Modrinth только отпечаток SHA-1. При локальной установке ничего не отправляется."
+      : " Identification sends only the SHA-1 fingerprint to Modrinth. Local installation sends nothing.";
+    choices = [["mod",ru ? "Добавить локально" : "Add locally"],["identify",ru ? "Добавить и распознать" : "Add and identify"]];
   } else {
     if (preview.kind === "skin") {
       skin = preview.bytes;
@@ -2864,7 +2997,7 @@ async function importDropped(path: string) {
       else navigate("mods");
       if (!count) return dropNotice(tr("schematicSkipped"));
     } else {
-      version = await api.installDrop(path,instance,target,pack ? title : null);
+      version = await api.installDrop(path,instance,target==="identify"?"mod":target,pack ? title : null,target==="identify");
       if (pack) await refreshImportedPack();
       if (tab === "mods") void loadMods();
     }
@@ -2990,31 +3123,48 @@ async function checkLinks() {
 }
 
 async function boot() {
-  ({ profile, status, default_dir: defaultDir, has_background: hasBackground = false } = await api.snapshot());
-  let milestone: Reward | null = null;
-  try {
-    [streak, milestone] = await openStreak();
-  } catch (e) {
-    log("failed", String(e));
-    error = "failed";
-    streak = { streakCount: 0, bestStreak: 0, lastDay: 0, unlockedRewards: [], activeCosmetics: [] };
-  }
+  const snapshot = api.snapshot();
+  const library = Promise.allSettled([api.instances(), openStreak()]);
+  ({ profile, status, default_dir: defaultDir, has_background: hasBackground = false } = await snapshot);
   profile.prefs.dimming = Math.max(20, Math.min(85, profile.prefs.dimming));
+  mount();
+  applyBackground();
+  q("#app").inert = true;
+  requestAnimationFrame(() => { if (booting) paint(); });
   if (profile.prefs.background === "custom") {
-    try {
-      await loadBackground(false);
-    } catch (e) {
+    const pending = loadBackground(false);
+    const request = backgroundRequest;
+    void pending.then(() => applyBackground()).catch(e => {
+      if (request !== backgroundRequest || profile.prefs.background !== "custom") return;
       profile.prefs.background = "forest";
       error = "backgroundError";
       log(error, String(e));
+      applyBackground();
+      if (!booting) paint();
+    });
+  }
+  const [[packs, rewards], local] = await Promise.all([
+    library, profile.prefs.loader === "local" ? api.localProfiles().catch(e => {
+      log("failed", String(e));
+      error = "failed";
+      return [];
+    }) : [],
+  ]);
+  let milestone: Reward | null = null;
+  if (rewards.status === "fulfilled") [streak, milestone] = rewards.value;
+  if (packs.status === "fulfilled") instances = packs.value;
+  for (const result of [packs, rewards]) {
+    if (result.status === "rejected") {
+      log("failed", String(result.reason));
+      error = "failed";
     }
   }
-  instances = await api.instances();
-  if(profile.prefs.loader==="local")locals=await api.localProfiles();
+  locals = local;
+  booting = false;
+  q("#app").inert = false;
   const selected = profile.prefs.version;
   if (/^[0-9][a-zA-Z0-9._-]*$/.test(selected) && !api.versions.some(([v]) => v === selected))
     api.versions.unshift([selected, "release"]);
-  mount();
   if(api.desktop) void initFriends({profile:()=>profile,redraw:()=>{if(tab==="friends")paint()},speak:event=>react(event,true),launch,persist,busy:activeJob,escape:esc}).catch(problem);
   if(api.desktop) void listenForDrops().catch(problem);
   applyBackground();

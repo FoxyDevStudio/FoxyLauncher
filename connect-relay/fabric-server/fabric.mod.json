@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "foxy_connect_guard",
+  "version": "0.1.0",
+  "name": "Foxy Connect Admission Guard",
+  "environment": "server",
+  "mixins": ["foxy-connect.mixins.json"],
+  "depends": { "fabricloader": ">=0.16.14", "minecraft": "1.21.1", "java": ">=21" }
+}

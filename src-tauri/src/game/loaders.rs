@@ -199,6 +199,25 @@ pub(crate) async fn list_loaders(
         .map_err(|e| format!("{e:#}"))
 }
 
+async fn maven_checksum(http: &Client, root: &Path, url: &str) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let key = format!("{:x}", Sha256::digest(url.as_bytes()));
+    let path = root.join("checksums").join(key);
+    if let Some(hash) = crate::recovery::load(&path, |b| {
+        ensure!(
+            b.len() == 40 && b.iter().all(u8::is_ascii_hexdigit),
+            "Invalid Maven checksum"
+        );
+        Ok(std::str::from_utf8(b)?.to_owned())
+    })? {
+        return Ok(hash);
+    }
+    let hash = checksum(http, url).await?;
+    fs::create_dir_all(root.join("checksums"))?;
+    crate::recovery::save(&path, hash.as_bytes())?;
+    Ok(hash)
+}
+
 pub(super) async fn checksum(http: &Client, url: &str) -> Result<String> {
     let text = http
         .get(format!("{url}.sha1"))
@@ -216,19 +235,26 @@ pub(super) async fn checksum(http: &Client, url: &str) -> Result<String> {
 }
 
 async fn installer(http: &Client, root: &Path, p: &Preferences, exe: &Path) -> Result<()> {
+    if p.loader == "optifine" {
+        return optifine::install(http, root, p, exe, None).await;
+    }
+    let output = root;
+    let work = tempfile::tempdir_in(output)?;
+    let root = work.path();
     let build = &p.build;
     let profiles = root.join("launcher_profiles.json");
     if !profiles.exists() {
         fs::write(profiles, br#"{"profiles":{}}"#)?;
     }
     let base = root.join("versions").join(&p.version);
+    fs::create_dir_all(&base)?;
+    let source = output.join("versions").join(&p.version);
+    let vanilla_json = source.join(format!("{}.json", p.version));
+    if vanilla_json.is_file() {
+        fs::copy(&vanilla_json, base.join(format!("{}.json", p.version)))?;
+    }
     let vanilla = base.join(format!("{}.jar", p.version));
-    if !vanilla.exists() {
-        fs::copy(base.join("client.jar"), vanilla)?;
-    }
-    if p.loader == "optifine" {
-        return optifine::install(http, root, p, exe, None).await;
-    }
+    fs::copy(source.join("client.jar"), vanilla)?;
     let (repo, file) = if p.loader == "forge" {
         let v = format!("{}-{build}", p.version);
         (format!("{FORGE}/{v}"), format!("forge-{v}-installer.jar"))
@@ -239,7 +265,7 @@ async fn installer(http: &Client, root: &Path, p: &Preferences, exe: &Path) -> R
         )
     };
     let url = format!("{repo}/{file}");
-    let installer = root.join("installers").join(file);
+    let installer = output.join("installers").join(file);
     download::fetch(http, &url, &checksum(http, &url).await?, &installer).await?;
     let out = super::crash::installer_output(
         java::command(exe)
@@ -277,6 +303,53 @@ async fn installer(http: &Client, root: &Path, p: &Preferences, exe: &Path) -> R
         let path = profile_path(root, &id(p));
         fs::create_dir_all(path.parent().context("profile directory")?)?;
         fs::write(path, serde_json::to_vec_pretty(&profile)?)?;
+    }
+    let name = id(p);
+    let path = profile_path(root, &name);
+    let mut profile: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    ensure!(
+        profile["id"] == name && profile["inheritsFrom"] == p.version,
+        "Unexpected installer profile"
+    );
+    pin_generated(root, &mut profile)?;
+    fs::write(&path, serde_json::to_vec_pretty(&profile)?)?;
+    optifine::copy_tree(&root.join("libraries"), &output.join("libraries"))?;
+    optifine::copy_tree(
+        &root.join("versions").join(&name),
+        &output.join("versions").join(&name),
+    )?;
+    Ok(())
+}
+
+// Only called on a fresh, isolated installer output, never on the shared cache.
+fn pin_generated(work: &Path, profile: &mut Value) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    for lib in profile["libraries"]
+        .as_array_mut()
+        .context("Installer libraries")?
+    {
+        let art = &lib["downloads"]["artifact"];
+        let name = if art.is_null() {
+            if lib["sha1"].is_string() || lib["natives"].is_object() {
+                continue;
+            }
+            coordinate(lib["name"].as_str().context("Library name")?)?.1
+        } else {
+            if art["sha1"].as_str().is_some_and(|s| !s.is_empty())
+                || art["url"].as_str().is_some_and(|s| !s.is_empty())
+            {
+                continue;
+            }
+            art["path"].as_str().context("Artifact path")?.to_owned()
+        };
+        let path = work.join("libraries").join(relative(&name)?);
+        if path.is_file() {
+            let mut digest = Sha256::new();
+            let f = fs::File::open(path)?;
+            let size = f.metadata()?.len();
+            crate::profiles::library::copy_limited(f, &mut digest, size, 2_u64 << 30)?;
+            lib["foxyGeneratedSha256"] = json!(format!("{:x}", digest.finalize()));
+        }
     }
     Ok(())
 }
@@ -477,8 +550,17 @@ pub(super) async fn apply(
     ensure!(base == p.version, "Unexpected parent profile");
     if api.is_none() && !profiles.is_empty() {
         let vanilla = parent.join(format!("{}.jar", p.version));
-        if !vanilla.exists() {
-            fs::copy(&client, &vanilla)?;
+        let current = if vanilla == client {
+            true
+        } else if let Some(hash) = game.meta["downloads"]["client"]["sha1"].as_str() {
+            download::verified(vanilla.clone(), hash.to_owned()).await?
+        } else {
+            false
+        };
+        if !current {
+            let mut temp = tempfile::NamedTempFile::new_in(&parent)?;
+            crate::profiles::library::copy_local(&client, &mut temp, 2_u64 << 30)?;
+            temp.persist(&vanilla)?;
         }
         client = vanilla;
     }
@@ -495,13 +577,33 @@ pub(super) async fn apply(
     let mut cp = Vec::<PathBuf>::new();
     for lib in game.meta["libraries"].as_array().context("libraries")? {
         let art = &lib["downloads"]["artifact"];
+        if let Some(hash) = lib["foxyGeneratedSha256"].as_str() {
+            ensure!(
+                hash.len() == 64 && hash.bytes().all(|x| x.is_ascii_hexdigit()),
+                "Invalid installer digest"
+            );
+            let file = if art.is_null() {
+                coordinate(lib["name"].as_str().context("Library name")?)?.1
+            } else {
+                art["path"].as_str().context("Artifact path")?.to_owned()
+            };
+            let dest = root.join("libraries").join(relative(&file)?);
+            ensure!(
+                download::verified(dest.clone(), hash.into()).await?,
+                "Installer output changed. Reinstall the loader"
+            );
+            if !cp.contains(&dest) {
+                cp.push(dest)
+            }
+            continue;
+        }
         if art.is_null() {
             if lib["natives"].is_object() {
                 continue;
             }
             let (_, maven) = coordinate(lib["name"].as_str().context("Library name")?)?;
             let dest = root.join("libraries").join(&maven);
-            if !dest.is_file() || lib["sha1"].is_string() {
+            {
                 let repo = lib["url"].as_str().unwrap_or(match p.loader.as_str() {
                     "quilt" => "https://maven.quiltmc.org/repository/release",
                     "fabric" => "https://maven.fabricmc.net",
@@ -510,7 +612,7 @@ pub(super) async fn apply(
                 let url = format!("{}/{maven}", repo.trim_end_matches('/'));
                 let sha1 = match lib["sha1"].as_str() {
                     Some(s) => s.to_owned(),
-                    None => checksum(http, &url).await?,
+                    None => maven_checksum(http, root, &url).await?,
                 };
                 files.push((
                     File {
@@ -537,10 +639,13 @@ pub(super) async fn apply(
         }
         if !game.classpath.contains(&dest) {
             if art["url"].as_str().is_none_or(str::is_empty) {
+                let expected = art["sha1"]
+                    .as_str()
+                    .filter(|s| s.len() == 40)
+                    .context("Missing digest. Reinstall the loader")?;
                 ensure!(
-                    dest.is_file(),
-                    "Missing installer output {}",
-                    dest.display()
+                    download::verified(dest.clone(), expected.into()).await?,
+                    "Installer output changed. Reinstall the loader"
                 );
             } else {
                 files.push((serde_json::from_value::<File>(art.clone())?, dest.clone()));
@@ -559,6 +664,45 @@ pub(super) async fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn generated_output_is_pinned_in_isolated_profile() -> Result<()> {
+        let work = tempfile::tempdir()?;
+        let dir = work.path().join("libraries/a/b/1");
+        fs::create_dir_all(&dir)?;
+        let jar = dir.join("b-1.jar");
+        fs::write(&jar, b"generated")?;
+        let mut meta = json!({"libraries":[{"name":"a:b:1"},{"name":"a:c:1"}]});
+        pin_generated(work.path(), &mut meta)?;
+        let hash = meta["libraries"][0]["foxyGeneratedSha256"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(meta["libraries"][1]["foxyGeneratedSha256"].is_null());
+        assert!(download::verified(jar.clone(), hash.clone()).await?);
+        fs::write(&jar, b"changed")?;
+        assert!(!download::verified(jar, hash).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn warm_maven_cache_checks_expected_digest_offline() -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let d = tempfile::tempdir()?;
+        let url = "https://fixture.invalid/group/example.jar";
+        let path = d.path().join("example.jar");
+        fs::create_dir(d.path().join("checksums"))?;
+        let key = format!("{:x}", Sha256::digest(url.as_bytes()));
+        crate::recovery::save(
+            &d.path().join("checksums").join(key),
+            b"a9993e364706816aba3e25717850c26c9cd0d89d",
+        )?;
+        let expected = maven_checksum(&download::client()?, d.path(), url).await?;
+        fs::write(&path, b"abc")?;
+        assert!(download::verified(path.clone(), expected.clone()).await?);
+        fs::write(&path, b"abd")?;
+        assert!(!download::verified(path, expected).await?);
+        Ok(())
+    }
     fn base() -> Game {
         Game {
             meta: json!({"id":"1.21.1","libraries":[{"name":"a:b:1"},{"name":"a:b:1:natives-windows"}],"arguments":{"jvm":["-cp","${classpath}"],"game":["--demo"]}}),

@@ -1,0 +1,8 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "foxy.connect.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "mixins": ["LoginGuard","CommonAccess","ConfigurationGuard","ConnectionGuard"],
+  "injectors": { "defaultRequire": 1 }
+}

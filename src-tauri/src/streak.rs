@@ -1,8 +1,8 @@
 use crate::{Result, Store};
-use chrono::{Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use tauri::State;
+use time::OffsetDateTime;
 
 const REWARDS: [u32; 5] = [3, 10, 30, 100, 1000];
 
@@ -82,7 +82,8 @@ pub(crate) fn open_streak(
     store: State<Store>,
     legacy: Option<String>,
 ) -> Result<(Streak, Option<u32>)> {
-    let today = (Local::now().date_naive() - NaiveDate::default()).num_days();
+    let now = OffsetDateTime::now_local().map_err(|e| e.to_string())?;
+    let today = (now.date() - OffsetDateTime::UNIX_EPOCH.date()).whole_days();
     let mut state = store.lock()?;
     let mut next = state.profile.clone();
     let milestone = next.streak.open(today, legacy.as_deref());

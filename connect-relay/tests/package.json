@@ -1,0 +1,11 @@
+{
+  "name": "foxy-connect-sql-tests",
+  "devDependencies": {
+    "@electric-sql/pglite": "0.6.3"
+  },
+  "version": "1.0.0",
+  "scripts": {
+    "test": "node lobby.cjs && node session.cjs"
+  },
+  "private": true
+}

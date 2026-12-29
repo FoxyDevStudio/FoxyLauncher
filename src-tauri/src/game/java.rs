@@ -6,9 +6,11 @@ use anyhow::{ensure, Context, Result};
 use reqwest::Client;
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     env, fs,
     path::{Path, PathBuf},
-    time::Duration,
+    sync::Mutex,
+    time::{Duration, SystemTime},
 };
 use tokio::process::Command;
 
@@ -19,24 +21,86 @@ pub(super) fn command(exe: &Path) -> Command {
     cmd
 }
 
+#[derive(PartialEq, Eq)]
+struct RuntimeStamp {
+    exe: (u64, SystemTime),
+    jvm: Option<(u64, SystemTime)>,
+    release: Option<(u64, SystemTime)>,
+}
+
+static PROBES: Mutex<BTreeMap<PathBuf, (RuntimeStamp, u64)>> = Mutex::new(BTreeMap::new());
+
+fn stamp(exe: &Path) -> Option<RuntimeStamp> {
+    fn file(path: &Path) -> Option<(u64, SystemTime)> {
+        let meta = path.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        Some((meta.len(), meta.modified().ok()?))
+    }
+    let bin = exe.parent()?;
+    Some(RuntimeStamp {
+        exe: file(exe)?,
+        jvm: file(&bin.join("server/jvm.dll"))
+            .or_else(|| file(&bin.parent()?.join("jre/bin/server/jvm.dll"))),
+        release: file(&bin.parent()?.join("release")),
+    })
+}
+
 async fn probe(exe: &Path) -> Option<u64> {
-    if !exe.is_file() {
-        return None;
+    let current = stamp(exe)?;
+    if let Ok(mut cache) = PROBES.lock() {
+        if let Some((saved, version)) = cache.get(exe) {
+            if saved == &current {
+                return Some(*version);
+            }
+            cache.remove(exe);
+        }
     }
     let mut cmd = command(exe);
     cmd.kill_on_drop(true)
         .args(["-XshowSettings:properties", "-version"]);
-    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(8), cmd.output()).await else {
-        return None;
-    };
-    let props = String::from_utf8_lossy(&out.stderr);
-    if !out.status.success() || !props.contains("sun.arch.data.model = 64") {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+    let mut child = cmd
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let mut output = Vec::new();
+    let status = tokio::time::timeout(Duration::from_secs(8), async {
+        child
+            .stderr
+            .take()?
+            .take(65537)
+            .read_to_end(&mut output)
+            .await
+            .ok()?;
+        if output.len() > 65536 {
+            return None;
+        }
+        child.wait().await.ok()
+    })
+    .await
+    .ok()??;
+    let props = String::from_utf8_lossy(&output);
+    if !status.success() || !props.contains("sun.arch.data.model = 64") {
         return None;
     }
     let spec = props
         .lines()
         .find_map(|line| line.trim().strip_prefix("java.specification.version = "))?;
-    spec.strip_prefix("1.").unwrap_or(spec).parse().ok()
+    let version = spec.strip_prefix("1.").unwrap_or(spec).parse().ok()?;
+    if stamp(exe)? != current {
+        return None;
+    }
+    if let Ok(mut cache) = PROBES.lock() {
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        cache.insert(exe.to_owned(), (current, version));
+    }
+    Some(version)
 }
 
 async fn compatible(exe: &Path, major: u64) -> bool {
@@ -78,38 +142,148 @@ fn candidates(root: &Path) -> Vec<PathBuf> {
         }
     }
     let mut seen = std::collections::HashSet::new();
-    candidates.retain(|p| p.is_file() && seen.insert(p.to_string_lossy().to_lowercase()));
+    candidates.retain(|p| {
+        p.is_absolute()
+            && !p.to_string_lossy().starts_with(r"\\")
+            && p.is_file()
+            && seen.insert(p.to_string_lossy().to_lowercase())
+    });
     candidates
 }
 
-pub(super) async fn installed(root: &Path) -> Vec<(u64, PathBuf, bool)> {
-    let mut result = Vec::new();
-    for candidate in candidates(root) {
-        if let Some(major) = probe(&candidate).await {
-            let portable = candidate.starts_with(root.join("runtime"));
-            result.push((major, candidate, portable));
-        }
+fn passive_version(exe: &Path) -> Option<u64> {
+    let path = exe.parent()?.parent()?.join("release");
+    if path.metadata().ok()?.len() > 65536 {
+        return None;
     }
-    result.sort();
-    result
+    let text = fs::read_to_string(path).ok()?;
+    let version = text
+        .lines()
+        .find_map(|l| l.strip_prefix("JAVA_VERSION="))?
+        .trim_matches('"');
+    version
+        .strip_prefix("1.")
+        .unwrap_or(version)
+        .split(['.', '-', '+', '_'])
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn trust_file(root: &Path, major: u64) -> PathBuf {
+    root.join("runtime").join(format!("trusted-{major}.json"))
+}
+
+fn fingerprint(exe: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut sum = Sha256::new();
+    let bin = exe.parent().context("Java bin")?;
+    let home = bin.parent().context("Java home")?;
+    let mut jvm = bin.join("server/jvm.dll");
+    if !jvm.try_exists()? {
+        jvm = home.join("jre/bin/server/jvm.dll");
+    }
+    for file in [exe.to_owned(), jvm, home.join("release")] {
+        crate::profiles::library::check(&file)?;
+        let mut f = fs::File::open(file)?;
+        let len = f.metadata()?.len();
+        ensure!(len <= 128 << 20, "Oversized Java component");
+        sum.update(len.to_le_bytes());
+        ensure!(
+            std::io::copy(&mut std::io::Read::take(&mut f, len + 1), &mut sum)? == len,
+            "Java changed"
+        );
+    }
+    Ok(format!("{:x}", sum.finalize()))
+}
+
+fn remember(root: &Path, major: u64, exe: &Path, digest: String) -> Result<()> {
+    fs::create_dir_all(root.join("runtime"))?;
+    let bytes = serde_json::to_vec(&(exe, digest))?;
+    crate::recovery::save(&trust_file(root, major), &bytes)
+}
+
+fn trusted(root: &Path, major: u64) -> Option<PathBuf> {
+    let (path, digest): (PathBuf, String) =
+        crate::recovery::load(&trust_file(root, major), |b| Ok(serde_json::from_slice(b)?))
+            .ok()??;
+    if !path.is_absolute()
+        || path.to_string_lossy().starts_with(r"\\")
+        || path.file_name()? != "java.exe"
+    {
+        return None;
+    }
+    (fingerprint(&path).ok()? == digest).then_some(path)
+}
+
+pub(super) async fn installed(root: &Path) -> Vec<(u64, PathBuf, bool, bool)> {
+    let base = root.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut result = Vec::new();
+        let mut selected = BTreeMap::new();
+        for path in candidates(&base) {
+            if let Some(major) = passive_version(&path) {
+                let chosen = selected
+                    .entry(major)
+                    .or_insert_with(|| trusted(&base, major))
+                    .as_ref()
+                    == Some(&path);
+                result.push((
+                    major,
+                    path.clone(),
+                    path.starts_with(base.join("runtime")),
+                    chosen,
+                ));
+            }
+        }
+        result.sort();
+        result
+    })
+    .await
+    .unwrap_or_default()
+}
+
+pub(super) async fn approve(root: &Path, path: PathBuf) -> Result<()> {
+    ensure!(candidates(root).contains(&path), "Unknown Java");
+    let major = passive_version(&path).context("Missing Java version")?;
+    let before = fingerprint(&path)?;
+    let answer = rfd::AsyncMessageDialog::new()
+        .set_title("FoxyLauncher · Java")
+        .set_description(format!(
+            "Разрешить запуск Java {major}? / Trust this Java runtime?\n{}",
+            path.display()
+        ))
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .show()
+        .await;
+    ensure!(answer == rfd::MessageDialogResult::Yes, "Cancelled");
+    ensure!(
+        fingerprint(&path)? == before && compatible(&path, major).await,
+        "Java changed or incompatible"
+    );
+    remember(root, major, &path, before)
+}
+
+pub(super) async fn locate(root: &Path, major: u64) -> Option<PathBuf> {
+    let base = root.to_owned();
+    let path = tokio::task::spawn_blocking(move || trusted(&base, major))
+        .await
+        .ok()??;
+    compatible(&path, major).await.then_some(path)
 }
 
 pub(super) async fn find(http: &Client, root: &Path, major: u64) -> Result<PathBuf> {
-    let mut paths = candidates(root);
-    paths.sort_by_key(|p| !p.starts_with(root.join("runtime").join(major.to_string())));
-    for candidate in paths {
-        if compatible(&candidate, major).await {
-            return Ok(candidate);
-        }
+    match locate(root, major).await {
+        Some(exe) => Ok(exe),
+        None => install(http, root, major).await,
     }
-    install(http, root, major).await
 }
 
 pub(super) async fn install(http: &Client, root: &Path, major: u64) -> Result<PathBuf> {
     let runtime = root.join("runtime");
     let target = runtime.join(major.to_string());
     let exe = target.join("bin/java.exe");
-    if compatible(&exe, major).await {
+    if trusted(root, major).as_ref() == Some(&exe) && compatible(&exe, major).await {
         return Ok(exe);
     }
     let url = format!("https://api.adoptium.net/v3/assets/latest/{major}/hotspot?architecture=x64&image_type=jre&os=windows");
@@ -149,12 +323,32 @@ pub(super) async fn install(http: &Client, root: &Path, major: u64) -> Result<Pa
         compatible(&home.join("bin/java.exe"), major).await,
         "Incompatible Java {major}"
     );
-    if target.exists() {
-        let backup = target.with_file_name(format!("{major}-previous"));
-        fs::rename(&target, &backup).with_context(|| format!("Backup {}", target.display()))?;
-    }
-    fs::rename(home, target)?;
+    let digest = fingerprint(&home.join("bin/java.exe"))?;
+    replace_runtime(&home, &target, || remember(root, major, &exe, digest))?;
     Ok(exe)
+}
+
+fn replace_runtime(home: &Path, target: &Path, commit: impl FnOnce() -> Result<()>) -> Result<()> {
+    crate::profiles::library::check(target)?;
+    let backup = target.with_file_name(format!("previous-{}", uuid::Uuid::new_v4()));
+    let old = target.try_exists()?;
+    if old {
+        fs::rename(target, &backup)?;
+    }
+    let result = fs::rename(home, target)
+        .map_err(anyhow::Error::from)
+        .and_then(|()| commit());
+    if let Err(error) = result {
+        if !home.try_exists()? && target.try_exists()? {
+            fs::rename(target, home)?;
+        }
+        if old {
+            fs::rename(&backup, target)
+                .with_context(|| format!("Restore Java from {}", backup.display()))?;
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 pub(super) fn offline_uuid(name: &str) -> String {
@@ -273,6 +467,37 @@ pub(super) fn launch_with_agent(
 #[cfg(test)]
 mod tests {
     #[tokio::test]
+    async fn matching_portable_runtime_is_preferred_and_revalidated() -> anyhow::Result<()> {
+        use std::fs;
+        let root = tempfile::tempdir()?;
+        let home = root.path().join("runtime/21");
+        let exe = home.join("bin/java.exe");
+        let jvm = home.join("bin/server/jvm.dll");
+        fs::create_dir_all(home.join("bin/server"))?;
+        assert!(super::stamp(&exe).is_none());
+        fs::write(&exe, b"test")?;
+        fs::write(&jvm, b"test")?;
+        fs::write(home.join("release"), b"JAVA_VERSION=\"21.0.1\"")?;
+        assert_eq!(super::passive_version(&exe), Some(21));
+        assert!(super::locate(root.path(), 21).await.is_none());
+        super::remember(root.path(), 21, &exe, super::fingerprint(&exe)?)?;
+        let old = super::stamp(&exe).unwrap();
+        super::PROBES.lock().unwrap().insert(exe.clone(), (old, 21));
+        assert_eq!(super::locate(root.path(), 21).await, Some(exe.clone()));
+        let (old, _) = super::PROBES.lock().unwrap().remove(&exe).unwrap();
+        fs::write(&jvm, b"new jvm")?;
+        let after_jvm = super::stamp(&exe).unwrap();
+        assert!(old != after_jvm);
+        assert!(super::trusted(root.path(), 21).is_none());
+        fs::write(&exe, b"new exe")?;
+        let after_exe = super::stamp(&exe).unwrap();
+        assert!(after_jvm != after_exe);
+        fs::write(home.join("release"), b"21.0.1")?;
+        assert!(super::stamp(&exe).unwrap() != after_exe);
+        Ok(())
+    }
+
+    #[tokio::test]
     #[ignore = "May download and run the verified Windows Temurin JRE"]
     async fn java_21_probe() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
@@ -280,6 +505,20 @@ mod tests {
         let exe = super::find(&client, root.path(), 21).await?;
         assert!(super::compatible(&exe, 21).await);
         assert_eq!(exe, super::find(&client, root.path(), 21).await?);
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_failure_restores_prior_runtime() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let old = root.path().join("21");
+        let new = root.path().join("new");
+        std::fs::create_dir(&old)?;
+        std::fs::write(old.join("marker"), b"old")?;
+        assert!(super::replace_runtime(&new, &old, || Ok(())).is_err());
+        std::fs::create_dir(&new)?;
+        assert!(super::replace_runtime(&new, &old, || anyhow::bail!("trust save failed")).is_err());
+        assert_eq!(std::fs::read(old.join("marker"))?, b"old");
         Ok(())
     }
 

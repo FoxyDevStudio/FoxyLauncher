@@ -271,7 +271,11 @@ fn available_disk_bytes(path: &Path) -> io::Result<u64> {
         ) -> i32;
     }
 
-    let path = path.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let path = path
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect::<Vec<_>>();
     let mut available = 0;
     // SAFETY: path is NUL-terminated, available is writable, and the other outputs are optional.
     let success = unsafe {
@@ -288,17 +292,45 @@ fn available_disk_bytes(path: &Path) -> io::Result<u64> {
     Ok(available)
 }
 
-fn ensure_disk_headroom(_dir: &Path, _bytes: u64) -> Result<()> {
+pub(crate) fn ensure_disk_headroom(_dir: &Path, _bytes: u64) -> Result<()> {
     #[cfg(windows)]
     {
-        let needed = _bytes.checked_add(DISK_RESERVE).context("Disk size overflow")?;
+        let needed = _bytes
+            .checked_add(DISK_RESERVE)
+            .context("Disk size overflow")?;
         let available = available_disk_bytes(_dir).context("Cannot check disk space")?;
         ensure!(available >= needed, "Not enough free disk space");
     }
     Ok(())
 }
 
-fn backup_size(dir: &Path, depth: u8) -> Result<u64> {
+pub(crate) fn copy_limited(
+    reader: impl Read,
+    output: &mut impl io::Write,
+    size: u64,
+    limit: u64,
+) -> Result<()> {
+    ensure!(size <= limit && size < u64::MAX, "File exceeds copy limit");
+    ensure!(
+        io::copy(&mut reader.take(size + 1), output)? == size,
+        "File size changed"
+    );
+    Ok(())
+}
+
+pub(crate) fn copy_local(
+    path: &Path,
+    dest: &mut tempfile::NamedTempFile,
+    limit: u64,
+) -> Result<()> {
+    check(path)?;
+    let file = fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    ensure_disk_headroom(dest.path().parent().context("Target folder")?, size)?;
+    copy_limited(file, dest, size, limit)
+}
+
+pub(super) fn backup_size(dir: &Path, depth: u8) -> Result<u64> {
     check(dir)?;
     ensure!(depth < 96, "Directory tree too deep");
     let mut bytes = ENTRY_OVERHEAD;
@@ -337,7 +369,9 @@ pub(crate) fn extract(
         let raw = crate::archive::entry_name(&entry)?;
         ensure!(allowed(&raw), "Disallowed archive path: {raw}");
         if !entry.is_dir() {
-            unpacked = unpacked.checked_add(entry.size()).context("Archive too large")?;
+            unpacked = unpacked
+                .checked_add(entry.size())
+                .context("Archive too large")?;
             ensure!(unpacked <= limit, "Archive too large");
         }
     }
@@ -367,6 +401,19 @@ pub(crate) fn extract(
     Ok(())
 }
 
+fn backup_stamp(t: time::OffsetDateTime) -> String {
+    format!(
+        "{:04}-{:02}-{:02}_{:02}-{:02}-{:02}_{:03}",
+        t.year(),
+        u8::from(t.month()),
+        t.day(),
+        t.hour(),
+        t.minute(),
+        t.second(),
+        t.millisecond()
+    )
+}
+
 fn backup(saves: &Path, backups: &Path, name: &str) -> Result<()> {
     let dir = child(saves, name)?;
     let level = child(&dir, "level.dat")?;
@@ -382,7 +429,7 @@ fn backup(saves: &Path, backups: &Path, name: &str) -> Result<()> {
     )?;
     tree(&mut zip, &dir, name)?;
     zip.finish()?.sync_all()?;
-    let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S_%3f");
+    let stamp = backup_stamp(time::OffsetDateTime::now_local()?);
     temp.persist_noclobber(
         backups.join(format!("{stamp}-{}.zip", &Uuid::new_v4().to_string()[..8])),
     )?;
@@ -455,6 +502,28 @@ pub(crate) async fn world_action(
 mod tests {
     use super::*;
     use std::io::Write;
+    #[test]
+    fn local_backup_stamp_preserves_midnight_and_millis() -> Result<()> {
+        let t = time::OffsetDateTime::parse(
+            "2026-01-01T00:00:00.012+02:00",
+            &time::format_description::well_known::Rfc3339,
+        )?;
+        assert_eq!(backup_stamp(t), "2026-01-01_00-00-00_012");
+        assert_eq!(
+            (t.date() - t.to_offset(time::UtcOffset::UTC).date()).whole_days(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_copies_detect_size_changes() {
+        for (len, limit) in [(4, 4), (2, 4), (3, 2)] {
+            assert!(copy_limited(&b"abc"[..], &mut Vec::new(), len, limit).is_err());
+        }
+        assert!(copy_limited(&b"abc"[..], &mut Vec::new(), 3, 3).is_ok());
+    }
+
     #[test]
     fn world_roundtrip() -> Result<()> {
         let tmp = tempfile::tempdir()?;

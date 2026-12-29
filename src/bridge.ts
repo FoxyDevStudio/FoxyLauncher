@@ -63,7 +63,8 @@ export type Diagnosis = {
 };
 export type Status = { stage: Stage; percent: number; version: string; diagnosis?: Diagnosis };
 export type Kind = "release" | "snapshot" | "old_beta" | "old_alpha";
-export type Runtime = [major: number, path: string, portable: boolean];
+export type Runtime = [major: number, path: string, portable: boolean, trusted: boolean];
+export const trustJava = (path:string) => invoke<void>("trust_java",{path});
 export const versions: [string, Kind][] = [["1.21.1", "release"], ["1.20.4", "release"]];
 export const desktop = isTauri();
 export type LauncherUpdate = { repo:string; version:string; digest:string };
@@ -164,7 +165,7 @@ export async function loadVersions() {
   const releases = await invoke<typeof versions>("list_versions");
   if (releases.length) versions.splice(0, versions.length, ...releases);
 }
-export type ModConflict = { directory: string; instance: string; file: string };
+export type ModConflict = { directory: string; instance: string; file: string; digest: string };
 export async function runMinecraft(friend?:string, world=false, disableE4mc?: ModConflict) {
   if (!desktop) throw Error("FoxyLauncher desktop required");
   return invoke<ModConflict | null>("run_minecraft", {friend, world, disableE4mc});
@@ -188,7 +189,8 @@ export type Schematic = {
     name:string|null; author:string|null; enclosing_size:{x:number;y:number;z:number}|null; total_blocks:number|null;
   } | null;
 };
-export const listSchematics = (instanceId:string) => invoke<Schematic[]>("list_schematics",{instanceId});
+export const listSchematics = (instanceId:string) =>
+  invoke<{items:Schematic[];installed:[string,string][]}>("list_schematics",{instanceId});
 export type Material = {
   block_id:string; name:string; count:number; shulkers:number; stacks:number; remainder:number;
 };
@@ -202,16 +204,18 @@ export const getBlockTextures = (blockIds:string[]) =>
   invoke<Record<string,string>>("get_block_textures",{blockIds});
 export const getSchematicMaterials = (instanceId:string,filename:string) =>
   invoke<SchematicDetails>("get_schematic_materials",{instanceId,filename});
-export const previewCatalogSchematic = (url:string,member:string) =>
-  invoke<SchematicDetails>("preview_catalog_schematic",{url,member});
+export const previewCatalogSchematic = ({url,hash}:CatalogBuild,member:string) =>
+  invoke<SchematicDetails>("preview_catalog_schematic",{url,hash,member});
 export type CatalogBuild = {
-  title:string; author:string; preview:string; url:string; filename:string; files:string[];
+  title:string; author:string; preview:string; url:string; hash:string; filename:string; files:string[];
 };
 export type CatalogPage = {hits:CatalogBuild[]; has_more:boolean};
 export const searchBuilds = (query:string,category:string,page:number) =>
   invoke<CatalogPage>("search_schematics_catalog",{query,category,page});
-export const installBuild = (instanceId:string,{url,filename,title}:CatalogBuild) =>
-  invoke<{needs_litematica:boolean}>("install_catalog_schematic",{instanceId,url,filename,title});
+export const cancelBuildSearch = () => invoke<void>("cancel_schematic_search");
+export const catalogMembers = ({url,hash}:CatalogBuild) => invoke<string[]>("catalog_members",{url,hash});
+export const installBuild = (instanceId:string,{url,hash}:CatalogBuild,rename=false) =>
+  invoke<{needs_litematica:boolean;renamed:string[]}>("install_catalog_schematic",{instanceId,url,hash,rename});
 export const checkLitematica = (instanceId:string) =>
   invoke<{litematica:boolean;malilib:boolean}>("check_litematica_installed",{instanceId});
 export const installLitematica = (instanceId:string) => invoke<void>("install_litematica",{instanceId});
@@ -226,8 +230,8 @@ type DropPreview = {kind:"pack"; name:string} | {kind:"skin"; bytes:number[]} |
   {kind:"external"} | {kind:"mod"} | {kind:"schematic"} | {kind:"unsupported"} |
   {kind:"zip"; target:"shader"|"resourcepack"|"unknown"};
 export const inspectDrop = (path:string) => invoke<DropPreview>("inspect_drop",{path});
-export const installDrop = (path:string, instance:string, target:string, packName:string|null) =>
-  invoke<string|null>("install_drop",{path,instance,target,packName});
+export const installDrop = (path:string, instance:string, target:string, packName:string|null, identify=false) =>
+  invoke<string|null>("install_drop",{path,instance,target,packName,identify});
 const target = (p:Prefs) => p.instance ? "instance-"+p.instance : p.pack ? "pack-"+p.pack : p.loader+"-"+p.version;
 export type ModReport = {
   warnings:string[]; ready:string[]; updated:string[]; dependencies:string[]; incompatible:string[]; duplicates:string[]; unknown:string[];

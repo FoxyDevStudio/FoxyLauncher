@@ -10,11 +10,11 @@ use axum::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rsa::{
     pkcs8::{EncodePublicKey, LineEnding},
-    rand_core::OsRng,
-    Pkcs1v15Sign, RsaPrivateKey,
+    Pkcs1v15Sign, PrivateKey,
 };
 use serde_json::{json, Value};
-use sha1::{Digest, Sha1};
+use sha1_skin::{Digest, Sha1};
+use sha2::Digest as _;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -86,7 +86,7 @@ fn signed(
     skin: &str,
     cape: Option<String>,
 ) -> Result<(Value, Value)> {
-    let key = RsaPrivateKey::new(&mut OsRng, 2048)?;
+    let key = PrivateKey::new(&mut getrandom::SysRng, 2048)?;
     let public = key.to_public_key().to_public_key_pem(LineEnding::LF)?;
     let meta = json!({"meta":{"implementationName":"FoxyLauncher","serverName":"FoxyLauncher","feature.non_email_login":true},
         "skinDomains":["127.0.0.1","localhost"],"signaturePublickey":public});
@@ -284,7 +284,7 @@ mod tests {
             .1;
         let http = reqwest::Client::builder().no_proxy().build()?;
         let meta = http.get(base).send().await?.json::<Value>().await?;
-        let public = rsa::RsaPublicKey::from_public_key_pem(
+        let public = rsa::PublicKey::from_public_key_pem(
             meta["signaturePublickey"].as_str().context("key")?,
         )?;
         assert_eq!(
@@ -318,10 +318,18 @@ mod tests {
         let prop = &profile["properties"][0];
         assert_eq!(prop["name"], "textures");
         let data = prop["value"].as_str().context("texture")?;
+        let signature = STANDARD.decode(prop["signature"].as_str().context("signature")?)?;
+        assert!(public
+            .verify(
+                Pkcs1v15Sign::new::<Sha1>(),
+                &Sha1::digest(b"changed"),
+                &signature
+            )
+            .is_err());
         public.verify(
             Pkcs1v15Sign::new::<Sha1>(),
             &Sha1::digest(data.as_bytes()),
-            &STANDARD.decode(prop["signature"].as_str().context("signature")?)?,
+            &signature,
         )?;
         let value: Value = serde_json::from_slice(&STANDARD.decode(data)?)?;
         assert!(value["timestamp"].is_u64());

@@ -259,7 +259,7 @@ async fn populate(base: &Path, items: &[Item], progress: impl Fn(u8) -> Result<(
             crate::archive::destination(base, &item.path)?,
         ));
     }
-    download::batch(progress, &download::client()?, files).await?;
+    download::batch(progress, &mods::pack_client()?, files).await?;
     let folder = base.to_owned();
     tokio::task::spawn_blocking(move || crate::archive::check_content(&folder)).await??;
     for (dir, map) in maps {
@@ -383,7 +383,7 @@ pub(crate) async fn import_confirmed(
         match source {
             PackSource::Foxy(items) => populate(&base, &items, progress).await?,
             PackSource::Modrinth(index) => {
-                mods::populate_pack(&download::client()?, &index, &base, progress).await?;
+                mods::populate_pack(&index, &base, progress).await?;
                 write(&base, "instance.json", &spec)?;
             }
         }
@@ -448,7 +448,7 @@ mod tests {
         let PackSource::Modrinth(index) = source else {
             anyhow::bail!("Expected Modrinth pack");
         };
-        mods::populate_pack(&download::client()?, &index, &base, |_| Ok(())).await?;
+        mods::populate_pack(&index, &base, |_| Ok(())).await?;
         assert_eq!(fs::read(base.join("config/test.txt"))?, b"client");
         assert!(!base.join("mods/server.jar").exists());
         Ok(())

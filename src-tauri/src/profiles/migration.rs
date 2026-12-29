@@ -3,7 +3,12 @@ use crate::game::mods::{
     self,
     compat::{self, Plan, Report},
 };
-use std::sync::Mutex;
+use sha1::{Digest, Sha1};
+use std::{
+    collections::BTreeMap,
+    io::{Read, Write},
+    sync::Mutex,
+};
 use tokio::task::spawn_blocking;
 
 #[derive(Default)]
@@ -41,37 +46,98 @@ fn check_source(root: &Path, id: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+fn copy_jar(path: &Path, dest: &Path) -> Result<String> {
+    let mut input = fs::File::open(path)?;
+    let size = input.metadata()?.len();
+    ensure!(size <= 2_u64 << 30, "Mod too large");
+    let mut copied = 0;
+    let mut output = fs::File::create_new(dest)?;
+    let mut digest = Sha1::new();
+    let mut buf = [0; 64 * 1024];
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        copied += n as u64;
+        ensure!(copied <= size, "Mod grew while copying");
+        output.write_all(&buf[..n])?;
+        digest.update(&buf[..n]);
+    }
+    ensure!(copied == size, "Mod changed while copying");
+    output.set_permissions(input.metadata()?.permissions())?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn copy_tree(from: &Path, to: &Path, mods: &Path) -> Result<BTreeMap<String, String>> {
+    if !from.try_exists()? {
+        return Ok(BTreeMap::new());
+    }
+    let mut budget = library::backup_size(from, 0)?;
+    ensure!(budget <= 64_u64 << 30, "Migration too large");
+    fs::create_dir_all(to)?;
+    library::ensure_disk_headroom(to, budget)?;
+    copy_tree_inner(from, to, mods, &mut budget, 0)
+}
+
+fn copy_tree_inner(
+    from: &Path,
+    to: &Path,
+    mods: &Path,
+    budget: &mut u64,
+    depth: u8,
+) -> Result<BTreeMap<String, String>> {
+    ensure!(depth < 96, "Directory tree too deep");
     library::check(from)?;
     fs::create_dir_all(to)?;
+    let mut hashes = BTreeMap::new();
     if !from.try_exists()? {
-        return Ok(());
+        return Ok(hashes);
     }
+    let in_mods =
+        from == mods || (cfg!(windows) && from.as_os_str().eq_ignore_ascii_case(mods.as_os_str()));
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let path = entry.path();
         library::check(&path)?;
         let dest = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_tree(&path, &dest)?;
+        let kind = entry.file_type()?;
+        let size = entry.metadata()?.len();
+        *budget = budget
+            .checked_sub(if kind.is_file() { size } else { 0 })
+            .context("Migration budget exceeded")?;
+        if in_mods
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+        {
+            ensure!(kind.is_file(), "Invalid JAR: {}", path.display());
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("Invalid JAR name"))?;
+            hashes.insert(name, copy_jar(&path, &dest)?);
+        } else if kind.is_dir() {
+            hashes.extend(copy_tree_inner(&path, &dest, mods, budget, depth + 1)?);
         } else {
-            ensure!(
-                entry.file_type()?.is_file(),
-                "Unexpected file: {}",
-                path.display()
-            );
-            fs::copy(path, dest)?;
+            ensure!(kind.is_file(), "Unexpected file: {}", path.display());
+            library::copy_limited(
+                fs::File::open(path)?,
+                &mut fs::File::create_new(dest)?,
+                size,
+                16_u64 << 30,
+            )?;
         }
     }
-    Ok(())
+    Ok(hashes)
 }
 
 async fn stage_mods(base: &Path, plan: &Plan) -> Result<tempfile::TempDir> {
     let mods = base.join("mods");
     let temp = tempfile::tempdir_in(base)?;
     let stage = temp.path().join("mods");
-    spawn_blocking(move || copy_tree(&mods, &stage)).await??;
-    plan.stage(&temp.path().join("mods")).await?;
+    let hashes = spawn_blocking(move || copy_tree(&mods, &stage, &mods)).await??;
+    plan.stage(&temp.path().join("mods"), hashes).await?;
     Ok(temp)
 }
 
@@ -255,10 +321,10 @@ async fn migrate(
             .tempdir_in(root.join("instances"))?;
         let dest = temp.path().to_owned();
         let src = dir.clone();
-        spawn_blocking(move || copy_tree(&src, &dest)).await??;
+        let hashes = spawn_blocking(move || copy_tree(&src, &dest, &src.join("mods"))).await??;
         let base = temp.path().to_owned();
         fs::create_dir_all(base.join("mods"))?;
-        plan.stage(&base.join("mods")).await?;
+        plan.stage(&base.join("mods"), hashes).await?;
         (base, temp)
     } else {
         (dir.clone(), stage_mods(&dir, &plan).await?)
@@ -338,12 +404,42 @@ mod tests {
         let dest = tempfile::tempdir()?;
         fs::create_dir_all(src.path().join("saves/world"))?;
         fs::write(src.path().join("saves/world/level.dat"), b"current")?;
-        copy_tree(src.path(), dest.path())?;
+        copy_tree(src.path(), dest.path(), &src.path().join("mods"))?;
         fs::write(dest.path().join("saves/world/level.dat"), b"changed")?;
         assert_eq!(
             fs::read(src.path().join("saves/world/level.dat"))?,
             b"current"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn copy_hashes_only_active_mods_and_rejects_stale_plans() -> Result<()> {
+        let src = tempfile::tempdir()?;
+        let dest = tempfile::tempdir()?;
+        let mods = src.path().join("mods");
+        fs::create_dir_all(mods.join("extras"))?;
+        let data = vec![42; 150_001];
+        fs::write(mods.join("active.JAR"), &data)?;
+        fs::write(mods.join("old.jar.disabled"), b"disabled")?;
+        fs::write(mods.join("extras/nested.jar"), b"nested")?;
+        fs::write(src.path().join("other.jar"), b"outside")?;
+        let hashes = copy_tree(src.path(), dest.path(), &mods)?;
+        assert_eq!(hashes.len(), 1);
+        assert_eq!(hashes["active.JAR"], format!("{:x}", Sha1::digest(&data)));
+        assert_eq!(fs::read(dest.path().join("mods/active.JAR"))?, data);
+        assert_eq!(
+            fs::read(dest.path().join("mods/old.jar.disabled"))?,
+            b"disabled"
+        );
+        let plan = Plan::default();
+        assert!(stage_mods(src.path(), &plan).await.is_err());
+        assert_eq!(fs::read(mods.join("active.JAR"))?, data);
+        fs::remove_file(mods.join("active.JAR"))?;
+        let staged = stage_mods(src.path(), &plan).await?;
+        assert!(staged.path().join("mods/extras/nested.jar").is_file());
+        fs::write(mods.join("late.jar"), b"new")?;
+        assert!(plan.verify(mods).await.is_err());
         Ok(())
     }
 }

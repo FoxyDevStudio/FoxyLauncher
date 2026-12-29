@@ -1,11 +1,15 @@
 # Run with PowerShell 7 on Windows after packaging and any Authenticode step.
 param(
     [Parameter(Mandatory)][string]$Directory,
-    [switch]$LocalKey
+    [switch]$LocalKey,
+    [string]$Version,
+    [Parameter(Mandatory)][string]$Signer,
+    [Parameter(Mandatory)][string]$SignerSha256
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
-$version = (Get-Content -LiteralPath "$root/package.json" -Raw | ConvertFrom-Json).version
+if (!$Version -and $LocalKey) { $Version = (Get-Content -LiteralPath "$root/package.json" -Raw | ConvertFrom-Json).version }
+if (![IO.Path]::IsPathFullyQualified($Signer) -or (Split-Path -Leaf $Signer) -cne 'cargo-tauri.exe' -or $SignerSha256 -notmatch '^[a-f0-9]{64}$' -or (Get-FileHash -LiteralPath $Signer).Hash -ne $SignerSha256) { throw 'Untrusted Tauri signer' }
 if ($version -cnotmatch '^\d+\.\d+\.\d+$') { throw 'Expected stable version' }
 $name = "FoxyLauncher_${version}_x64-setup.exe"
 $file = Get-Item -LiteralPath (Join-Path $Directory $name)
@@ -22,13 +26,14 @@ try {
     }
     if (!$env:TAURI_SIGNING_PRIVATE_KEY) { throw 'Missing TAURI_SIGNING_PRIVATE_KEY' }
     $env:TAURI_SIGNING_PRIVATE_KEY = $env:TAURI_SIGNING_PRIVATE_KEY.Trim()
-    & node "$root/node_modules/@tauri-apps/cli/tauri.js" signer sign --password= --app-version $version $file.FullName | Out-Null
+    & $Signer signer sign --password= --app-version $version $file.FullName | Out-Null
     if ($LASTEXITCODE) { throw 'Signing failed' }
 } finally {
     Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY -ErrorAction SilentlyContinue
 }
 $signature = (Get-Content -Raw -LiteralPath ($file.FullName + '.sig')).Trim()
 if (!$signature -or (Get-FileHash -LiteralPath $file.FullName).Hash -ne $digest) { throw 'Invalid signing output' }
+Remove-Item -LiteralPath ($file.FullName + '.sig')
 $manifest = @{
     version = $version
     platforms = @{

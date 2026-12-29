@@ -1,17 +1,26 @@
 use super::{
     download::{self, File},
-    valid_id,
+    java, valid_id,
 };
+use crate::profiles::library;
 use anyhow::{ensure, Context, Result};
 use reqwest::Client;
 use serde_json::Value;
 use std::{
     collections::HashSet,
-    fs, io,
+    fs,
     path::{Component, Path, PathBuf},
+    time::{Duration, SystemTime},
 };
 
 const MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
+const MANIFEST_TTL: Duration = Duration::from_secs(15 * 60);
+
+fn manifest_fresh(path: &Path) -> bool {
+    path.metadata()
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t.elapsed().is_ok_and(|age| age < MANIFEST_TTL))
+}
 
 pub(super) async fn versions(root: &Path, refresh: bool) -> Result<Vec<Value>> {
     let path = root.join("version_manifest_v2.json");
@@ -20,8 +29,8 @@ pub(super) async fn versions(root: &Path, refresh: bool) -> Result<Vec<Value>> {
         ensure!(data["versions"].is_array(), "Invalid version manifest");
         Ok(data)
     })?;
-    let data = match cached {
-        Some(data) if !refresh => data,
+    let mut data = match cached {
+        Some(data) if !refresh || manifest_fresh(&path) => data,
         cached => {
             let online: Result<Value> = async {
                 let data = download::client()?
@@ -33,20 +42,27 @@ pub(super) async fn versions(root: &Path, refresh: bool) -> Result<Vec<Value>> {
                     .await?;
                 ensure!(data["versions"].is_array(), "Invalid version manifest");
                 fs::create_dir_all(root)?;
-                crate::recovery::save(&path, &serde_json::to_vec(&data)?)?;
+                crate::recovery::save_if_changed(&path, &serde_json::to_vec(&data)?)?;
+                // Extend the TTL across restarts even when both copies are unchanged.
+                if !manifest_fresh(&path) {
+                    fs::File::options()
+                        .write(true)
+                        .open(&path)?
+                        .set_modified(SystemTime::now())?;
+                }
                 Ok(data)
             }
             .await;
             online.or_else(|e| cached.ok_or(e))?
         }
     };
-    Ok(data["versions"]
-        .as_array()
-        .context("Missing versions")?
-        .iter()
-        .filter(|v| v["id"].as_str().is_some_and(valid_id))
-        .cloned()
-        .collect())
+    let mut entries = std::mem::take(
+        data["versions"]
+            .as_array_mut()
+            .context("Missing versions")?,
+    );
+    entries.retain(|v| v["id"].as_str().is_some_and(valid_id));
+    Ok(entries)
 }
 
 pub(super) fn allowed(item: &Value) -> bool {
@@ -86,9 +102,12 @@ pub(super) fn relative(name: &str) -> Result<&Path> {
 }
 
 fn extract(jars: Vec<PathBuf>, dest: &Path) -> Result<()> {
+    library::check(dest)?;
     fs::create_dir_all(dest)?;
+    let mut remaining = 1024_u64 << 20;
     for jar in jars {
         let mut zip = zip::ZipArchive::new(fs::File::open(jar)?)?;
+        ensure!(zip.len() <= 65536, "Too many native entries");
         for i in 0..zip.len() {
             let mut entry = zip.by_index(i)?;
             let name = crate::archive::entry_name(&entry)?;
@@ -106,8 +125,14 @@ fn extract(jars: Vec<PathBuf>, dest: &Path) -> Result<()> {
                         .and_then(|v| v.to_str())
                         .context("DLL name")?,
                 )?;
+                let size = entry.size();
+                remaining = remaining
+                    .checked_sub(size)
+                    .context("Native extraction limit")?;
+                library::check(&target)?;
+                library::ensure_disk_headroom(dest, size)?;
                 let mut temp = tempfile::NamedTempFile::new_in(dest)?;
-                io::copy(&mut entry, &mut temp)?;
+                library::copy_limited(&mut entry, &mut temp, size, 256 << 20)?;
                 temp.persist(target)?;
             }
         }
@@ -130,7 +155,9 @@ async fn prepare(
     id: &str,
     game_dir: &Path,
 ) -> Result<Game> {
-    prepare_profile(progress, http, root, id, game_dir, false).await
+    Ok(prepare_profile(progress, http, root, id, game_dir, false)
+        .await?
+        .0)
 }
 
 pub(super) async fn prepare_profile(
@@ -140,7 +167,7 @@ pub(super) async fn prepare_profile(
     id: &str,
     game_dir: &Path,
     local: bool,
-) -> Result<Game> {
+) -> Result<(Game, Option<PathBuf>)> {
     let dir = root.join("versions").join(id);
     let path = dir.join(format!("{id}.json"));
     if !local {
@@ -152,8 +179,26 @@ pub(super) async fn prepare_profile(
         let version: File = serde_json::from_value(entry)?;
         download::fetch(http, &version.url, &version.sha1, &path).await?;
     }
-    let mut meta: Value = serde_json::from_slice(&fs::read(path)?)?;
+    let meta: Value = serde_json::from_slice(&fs::read(path)?)?;
     ensure!(meta["id"] == id, "Wrong version");
+    let major = java::required(&meta);
+    // Only probe existing runtimes in parallel. Installation waits for valid game files.
+    tokio::try_join!(
+        prepare_files(progress, http, root, id, game_dir, local, meta),
+        async { Ok(java::locate(root, major).await) },
+    )
+}
+
+async fn prepare_files(
+    progress: impl Fn(u8) -> Result<()>,
+    http: &Client,
+    root: &Path,
+    id: &str,
+    game_dir: &Path,
+    local: bool,
+    mut meta: Value,
+) -> Result<Game> {
+    let dir = root.join("versions").join(id);
     let index = meta["assetIndex"]["id"]
         .as_str()
         .or_else(|| meta["assets"].as_str())
@@ -243,7 +288,7 @@ pub(super) async fn prepare_profile(
             ("map_to_resources", &resources),
         ] {
             if tree[flag] == true {
-                links.push((path.clone(), folder.join(relative(name)?)));
+                links.push((path.clone(), folder.join(relative(name)?), hash.to_string()));
             }
         }
         if seen.insert(path.clone()) {
@@ -263,11 +308,8 @@ pub(super) async fn prepare_profile(
     let dest = natives.clone();
     tokio::task::spawn_blocking(move || -> Result<()> {
         extract(jars, &dest)?;
-        for (src, dst) in links {
-            fs::create_dir_all(dst.parent().context("Asset folder")?)?;
-            if !dst.is_file() || fs::read(&src)? != fs::read(&dst)? {
-                fs::copy(src, dst)?;
-            }
+        for (src, dst, hash) in links {
+            legacy_asset(&src, &dst, &hash)?;
         }
         Ok(())
     })
@@ -280,8 +322,50 @@ pub(super) async fn prepare_profile(
     })
 }
 
+fn legacy_asset(src: &Path, dst: &Path, hash: &str) -> Result<()> {
+    use sha1::{Digest, Sha1};
+    fn matches(path: &Path, hash: &str, size: u64) -> Result<bool> {
+        let mut digest = Sha1::new();
+        let f = fs::File::open(path)?;
+        if f.metadata()?.len() != size {
+            return Ok(false);
+        }
+        library::copy_limited(f, &mut digest, size, 2_u64 << 30)?;
+        Ok(format!("{:x}", digest.finalize()) == hash)
+    }
+    for file in [src, dst] {
+        for path in file.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+            library::check(path)?;
+        }
+    }
+    let size = src.metadata()?.len();
+    if dst.is_file() && matches(dst, hash, size)? {
+        return Ok(());
+    }
+    let parent = dst.parent().context("Asset folder")?;
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    library::copy_local(src, &mut tmp, 2_u64 << 30)?;
+    ensure!(matches(tmp.path(), hash, size)?, "Asset digest mismatch");
+    tmp.persist(dst)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn legacy_asset_replaces_only_verified_data() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("asset");
+        let dst = dir.path().join("legacy/target");
+        std::fs::write(&src, b"abc")?;
+        let hash = "a9993e364706816aba3e25717850c26c9cd0d89d";
+        super::legacy_asset(&src, &dst, hash)?;
+        std::fs::write(&src, b"def")?;
+        assert!(super::legacy_asset(&src, &dst, "other").is_err());
+        assert_eq!(std::fs::read(dst)?, b"abc");
+        Ok(())
+    }
     use super::*;
     use serde_json::json;
     #[tokio::test]
@@ -393,6 +477,26 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn fresh_manifest_skips_refresh_until_ttl() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("version_manifest_v2.json");
+        fs::write(
+            &path,
+            br#"{"versions":[{"id":"1.21.1"},{"id":"../invalid"}]}"#,
+        )?;
+        assert!(manifest_fresh(&path));
+        let list = versions(temp.path(), true).await?;
+        assert_eq!(list, vec![json!({"id":"1.21.1"})]);
+        fs::File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(SystemTime::now() - MANIFEST_TTL - Duration::from_secs(1))?;
+        assert!(!manifest_fresh(&path));
+        assert_eq!(versions(temp.path(), false).await?, list);
+        assert!(!manifest_fresh(&path));
+        Ok(())
+    }
     #[tokio::test]
     async fn restores_versions_without_network() -> Result<()> {
         let root = tempfile::tempdir()?;

@@ -203,8 +203,12 @@ struct Snapshot {
 fn load_profile(app: AppHandle, store: State<Store>) -> Result<Snapshot> {
     let s = store.lock()?;
     Ok(Snapshot {
-        default_dir: app.path().data_dir().map_err(|e| e.to_string())?
-            .join("FoxyLauncher").join("minecraft"),
+        default_dir: app
+            .path()
+            .data_dir()
+            .map_err(|e| e.to_string())?
+            .join("FoxyLauncher")
+            .join("minecraft"),
         has_background: {
             let path = background::directory(&store).join(background::FILE);
             path.is_file() || path.with_added_extension("bak").is_file()
@@ -270,7 +274,9 @@ fn validate_skin_size(bytes: &[u8], legacy: bool) -> Result<()> {
         bytes: 4 * 1024 * 1024,
     });
     let mut reader = decoder.read_info().map_err(|_| "invalid_png")?;
-    if reader.info().width != 64 || !(reader.info().height == 64 || legacy && reader.info().height == 32) {
+    if reader.info().width != 64
+        || !(reader.info().height == 64 || legacy && reader.info().height == 32)
+    {
         return Err("invalid_png".into());
     }
     let mut out = vec![0; reader.output_buffer_size()];
@@ -357,6 +363,17 @@ fn main() -> tauri::Result<()> {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(game::SkinSession::default())
         .on_window_event(game::keep_skin_server_alive)
+        .manage(profiles::drops::Grants::default())
+        .on_window_event(|w, event| {
+            if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+                profiles::drops::dropped(w.app_handle(), w.label(), paths);
+            }
+        })
+        .on_webview_event(|w, event| {
+            if let tauri::WebviewEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+                profiles::drops::dropped(w.app_handle(), w.label(), paths);
+            }
+        })
         .manage(links::Pending::default())
         .manage(weather::Cache::default())
         .manage(profiles::schematics::catalog::Catalog::default())
@@ -420,6 +437,8 @@ fn main() -> tauri::Result<()> {
             profiles::schematics::materials::get_schematic_materials,
             profiles::schematics::textures::get_block_textures,
             profiles::schematics::catalog::search_schematics_catalog,
+            profiles::schematics::catalog::cancel_schematic_search,
+            profiles::schematics::catalog::catalog_members,
             profiles::schematics::catalog::preview_catalog_schematic,
             profiles::schematics::catalog::install_catalog_schematic,
             profiles::schematics::import_schematic,
@@ -431,7 +450,9 @@ fn main() -> tauri::Result<()> {
             game::list_versions,
             game::list_java,
             game::install_java,
+            game::trust_java,
             social::friends,
+            social::connect::foxy_connect,
             game::server_host::host_server,
             game::run_minecraft,
             game::loaders::list_loaders,
@@ -450,18 +471,20 @@ fn main() -> tauri::Result<()> {
             game::mods::delete_mod
         ])
         .build(tauri::generate_context!())?
-        .run(|app, event| {
-            match event {
-                tauri::RunEvent::ExitRequested { code: None, api, .. } if game::window_unloaded(app) || social::defer_exit(app) => {
-                    api.prevent_exit();
-                }
-                tauri::RunEvent::WindowEvent {
-                    label, event: tauri::WindowEvent::Destroyed, ..
-                } if label == "main" && game::window_unloaded(app) => {
-                    app.state::<game::SkinSession>().destroyed.notify_one();
-                }
-                _ => {}
+        .run(|app, event| match event {
+            tauri::RunEvent::ExitRequested {
+                code: None, api, ..
+            } if game::window_unloaded(app) || social::defer_exit(app) => {
+                api.prevent_exit();
             }
+            tauri::RunEvent::WindowEvent {
+                label,
+                event: tauri::WindowEvent::Destroyed,
+                ..
+            } if label == "main" && game::window_unloaded(app) => {
+                app.state::<game::SkinSession>().destroyed.notify_one();
+            }
+            _ => {}
         });
     Ok(())
 }

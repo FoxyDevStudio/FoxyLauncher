@@ -1,12 +1,14 @@
 -- For an existing install only; use friends.sql for a new Supabase project.
--- Existing friend relationships are preserved. Reissue previous invitations.
+-- Existing relationships remain. Legacy invitations are disabled.
 begin;
 alter table public.foxy_players add column if not exists last_request timestamptz;
 create index if not exists foxy_incoming on public.foxy_links(recipient);
 create index if not exists foxy_invites_recipient on public.foxy_invites(recipient);
 alter policy own_signal on public.foxy_signal using (recipient = (select auth.uid()));
-update public.foxy_invites set address='' where address not in ('','v2');
-update public.foxy_players set game=game-'server_name' where game ? 'server_name';
+delete from public.foxy_invites;
+update public.foxy_players set game=(game-'server_name') || jsonb_build_object('address','') where game is not null;
+revoke all on public.foxy_players, public.foxy_links, public.foxy_invites, public.foxy_signal from public, anon, authenticated;
+grant select on public.foxy_signal to authenticated;
 
 -- Keep this schema out of the Data API. Clients have no schema lookup rights.
 create schema if not exists foxy_private;
@@ -18,13 +20,14 @@ declare
  me uuid := auth.uid();
  peer uuid;
  stamp timestamptz := now();
- old_address text;
+ canonical uuid;
+ conflict_name text;
  notify_all boolean;
 begin
  playing := nullif(playing, 'null'::jsonb);
  if me is null or fid is null or code is null or code !~ '^[A-Za-z0-9_]{3,16}#[0-9]{4}$'
-    or action is null or action not in ('sync','request','accept','reject','cancel','invite','remove')
-    or (action <> 'sync' and (target is null or target !~ '^[A-Za-z0-9_]{3,16}#[0-9]{4}$'))
+    or action is null or action not in ('sync','request','accept','reject','cancel','remove')
+    or (action='request' and (target is null or target !~ '^[A-Za-z0-9_]{3,16}#[0-9]{4}$'))
     or (playing is not null and (jsonb_typeof(playing) <> 'object' or octet_length(playing::text) > 2048 or exists (
         select from unnest(array['version','loader','build','pack','instance','address']) k
         where jsonb_typeof(playing->k) is distinct from 'string'
@@ -34,27 +37,42 @@ begin
  if playing is not null then
     playing := jsonb_build_object('version',playing->>'version','loader',playing->>'loader',
       'build',playing->>'build','pack',playing->>'pack','instance',playing->>'instance',
-      'address',playing->>'address');
+      'address','');
  end if;
- perform pg_advisory_xact_lock(hashtextextended(me::text,0));
- select p.tag <> code or p.game is distinct from playing or p.seen < stamp - interval '75 seconds',
-        p.game->>'address'
- into notify_all, old_address from public.foxy_players p where p.owner=me;
- insert into public.foxy_players(owner,friend_id,tag,game) values(me,fid,code,playing)
- on conflict(owner) do update set tag=excluded.tag, game=excluded.game, seen=stamp;
-
- delete from public.foxy_invites i where i.sender=me and (
-    old_address is distinct from (playing->>'address') or i.sent <= stamp - interval '5 minutes'
- );
  if action <> 'sync' then
-   select p.owner into peer from public.foxy_players p where lower(p.tag)=lower(target);
+   if action='request' then
+     select owner into peer from public.foxy_players where lower(tag)=lower(target);
+   else
+     select owner into peer from public.foxy_players where friend_id=target::uuid;
+   end if;
    if peer is null or peer=me then raise exception 'unknown player'; end if;
-   -- Serialize edits by both ends of the same relationship.
-   perform pg_advisory_xact_lock(hashtextextended(least(me,peer)::text || greatest(me,peer)::text,1));
+ end if;
+ -- Serialize all links sharing either endpoint, including different senders.
+ perform pg_advisory_xact_lock(hashtextextended(least(me,peer)::text,0));
+ if peer is not null then
+   perform pg_advisory_xact_lock(hashtextextended(greatest(me,peer)::text,0));
+   if not exists (select from public.foxy_players where owner=peer and
+       (case when action='request' then lower(tag)=lower(target) else friend_id=target::uuid end))
+   then raise exception 'unknown player'; end if;
+ end if;
+ select p.tag <> code or p.game is distinct from playing or p.seen < stamp - interval '75 seconds'
+ into notify_all from public.foxy_players p where p.owner=me;
+ begin
+   insert into public.foxy_players(owner,friend_id,tag,game) values(me,gen_random_uuid(),code,playing)
+   on conflict(owner) do update set tag=excluded.tag, game=excluded.game, seen=stamp
+   returning friend_id into canonical;
+ exception when unique_violation then
+   get stacked diagnostics conflict_name = constraint_name;
+   if conflict_name = 'foxy_tag' then raise sqlstate 'PT409' using message='tag_taken'; end if;
+   raise;
+ end;
+
+ if action <> 'sync' then
    if action='request' then
      if exists (select from public.foxy_players p
          where p.owner=me and p.last_request > stamp - interval '10 seconds')
-        or (select count(*) from public.foxy_links l where me in (l.sender,l.recipient)) >= 100
+       or (select count(*) from public.foxy_links l where me in (l.sender,l.recipient)) >= 100
+       or (select count(*) from public.foxy_links l where peer in (l.sender,l.recipient)) >= 100
         or (select count(*) from public.foxy_links l
             where l.sender=me and not l.accepted) >= 20
         or (select count(*) from public.foxy_links l
@@ -64,10 +82,14 @@ begin
      insert into public.foxy_links(sender,recipient) values(me,peer);
      update public.foxy_players p set last_request=stamp where p.owner=me;
    elsif action='accept' then
+     if (select count(*) from public.foxy_links l where l.accepted and me in (l.sender,l.recipient)) >= 100
+        or (select count(*) from public.foxy_links l where l.accepted and peer in (l.sender,l.recipient)) >= 100
+     then raise exception 'friend limit reached'; end if;
      update public.foxy_links l set accepted=true where l.sender=peer and l.recipient=me and not l.accepted;
      if not found then raise exception 'missing request'; end if;
    elsif action='reject' then
      delete from public.foxy_links l where l.sender=peer and l.recipient=me and not l.accepted;
+     if not found then raise exception 'missing request'; end if;
    elsif action='cancel' then
      delete from public.foxy_links l where l.sender=me and l.recipient=peer and not l.accepted;
      if not found then raise exception 'missing outgoing request'; end if;
@@ -75,14 +97,6 @@ begin
      delete from public.foxy_links l where l.accepted and (l.sender,l.recipient) in ((me,peer),(peer,me));
      if not found then raise exception 'friend not found'; end if;
      delete from public.foxy_invites i where (i.sender,i.recipient) in ((me,peer),(peer,me));
-   elsif action='invite' and playing->>'address' <> '' and exists(
-     select 1 from public.foxy_links l where l.accepted and (l.sender,l.recipient) in ((me,peer),(peer,me))
-   ) then
-     -- 'v2' is a format marker, not the actual network address.
-     insert into public.foxy_invites as i(sender,recipient,sent,address) values(me,peer,stamp,'v2')
-     on conflict(sender,recipient) do update set sent=excluded.sent,address=excluded.address
-     where i.sent <= stamp - interval '30 seconds';
-     if not found then raise exception 'invite cooldown'; end if;
    else raise exception 'invalid action';
    end if;
  end if;
@@ -93,7 +107,7 @@ begin
    from public.foxy_links l where notify_all and l.accepted and me in (l.sender,l.recipient)
  ) recipients order by id on conflict(recipient) do update set changed=excluded.changed;
 
- return coalesce((select jsonb_agg(jsonb_build_object(
+ return jsonb_build_object('friend_id',canonical,'people',coalesce((select jsonb_agg(jsonb_build_object(
    'tag',p.tag,'friend_id',p.friend_id,
    'relation',case when l.accepted then 'friend' when l.sender=me then 'out' else 'in' end,
    'status',case when not l.accepted or p.seen < stamp - interval '75 seconds' then 'offline'
@@ -101,14 +115,10 @@ begin
    'game',case when l.accepted and p.seen >= stamp - interval '75 seconds' and p.game is not null then
      jsonb_build_object('version',p.game->>'version','loader',p.game->>'loader',
        'build',p.game->>'build','pack',p.game->>'pack','instance',p.game->>'instance',
-       'address',case when i.sent is not null then coalesce(p.game->>'address','') else '' end) end,
-   'invite',i.sent
+       'address','') end, 'invite',null
  ) order by p.tag) from public.foxy_links l
  join public.foxy_players p on p.owner=case when l.sender=me then l.recipient else l.sender end
- left join public.foxy_invites i on i.sender=p.owner and i.recipient=me and l.accepted
-   and i.address='v2' and i.sent > stamp - interval '5 minutes' and p.seen >= stamp - interval '75 seconds'
-   and coalesce(p.game->>'address','') <> ''
- where me in (l.sender,l.recipient)), '[]'::jsonb);
+ where me in (l.sender,l.recipient)), '[]'::jsonb));
 end $$;
 revoke all on function foxy_private.foxy_sync(uuid,text,jsonb,text,text) from public,anon;
 grant execute on function foxy_private.foxy_sync(uuid,text,jsonb,text,text) to authenticated;
@@ -116,7 +126,12 @@ grant execute on function foxy_private.foxy_sync(uuid,text,jsonb,text,text) to a
 -- SQL RETURN binds the private function at definition time, without granting USAGE.
 create or replace function public.foxy_sync(fid uuid, code text, playing jsonb, action text, target text)
 returns jsonb language sql security invoker set search_path = ''
+return foxy_private.foxy_sync(fid, code, playing, action, target)->'people';
+create or replace function public.foxy_sync_v2(fid uuid, code text, playing jsonb, action text, target text)
+returns jsonb language sql security invoker set search_path = ''
 return foxy_private.foxy_sync(fid, code, playing, action, target);
+revoke all on function public.foxy_sync_v2(uuid,text,jsonb,text,text) from public,anon;
+grant execute on function public.foxy_sync_v2(uuid,text,jsonb,text,text) to authenticated;
 revoke all on function public.foxy_sync(uuid,text,jsonb,text,text) from public,anon;
 grant execute on function public.foxy_sync(uuid,text,jsonb,text,text) to authenticated;
 commit;

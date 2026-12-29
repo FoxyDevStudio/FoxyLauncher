@@ -6,7 +6,9 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     io::Read,
-    path::Path,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::SystemTime,
 };
 use tauri::State;
 use zip::ZipArchive;
@@ -71,7 +73,25 @@ fn read_png(jar: &mut ZipArchive<fs::File>, name: &str) -> Result<String> {
     Ok(STANDARD.encode(bytes))
 }
 
+#[derive(Default)]
+struct TextureCache {
+    jars: Vec<(PathBuf, SystemTime, u64)>,
+    values: HashMap<String, Option<String>>,
+    bytes: usize,
+}
+
+static TEXTURES: Mutex<Option<TextureCache>> = Mutex::new(None);
+
+#[cfg(test)]
 fn load(versions: &Path, ids: &[String]) -> Result<HashMap<String, String>> {
+    load_for_version(versions, ids, "")
+}
+
+fn load_for_version(
+    versions: &Path,
+    ids: &[String],
+    preferred: &str,
+) -> Result<HashMap<String, String>> {
     let mut textures = HashMap::new();
     let mut pending = names(ids);
     if pending.is_empty() || !versions.is_dir() {
@@ -87,19 +107,49 @@ fn load(versions: &Path, ids: &[String]) -> Result<HashMap<String, String>> {
         let mut version = dir.file_name();
         version.push(".jar");
         for file in [path.join("client.jar"), path.join(version)] {
-            if file.is_file() && check(&file).is_ok() {
-                jars.push(file);
+            if let Ok(info) = file.metadata() {
+                if info.is_file() && check(&file).is_ok() {
+                    jars.push((file, info.modified()?, info.len()));
+                }
             }
         }
     }
-    jars.sort_by_cached_key(|file| {
-        std::cmp::Reverse(file.metadata().and_then(|m| m.modified()).ok())
+    jars.sort_by_key(|(path, modified, _)| {
+        let selected = path
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|s| s == preferred);
+        (!selected, std::cmp::Reverse(*modified))
     });
-    for file in jars {
+    if let Ok(mut guard) = TEXTURES.lock() {
+        let cache = guard.get_or_insert_with(TextureCache::default);
+        if cache.jars != jars {
+            *cache = TextureCache {
+                jars: jars.clone(),
+                ..Default::default()
+            };
+        }
+        pending.retain(|name| match cache.values.get(name) {
+            Some(Some(value)) => {
+                textures.insert(name.clone(), value.clone());
+                false
+            }
+            Some(None) => false,
+            None => true,
+        });
+    }
+    if pending.is_empty() || jars.is_empty() {
+        return Ok(textures);
+    }
+    let requested = pending.clone();
+    let mut complete = true;
+    for (file, _, _) in &jars {
         let Ok(file) = fs::File::open(file) else {
+            complete = false;
             continue;
         };
         let Ok(mut jar) = ZipArchive::new(file) else {
+            complete = false;
             continue;
         };
         pending.retain(|name| {
@@ -111,6 +161,24 @@ fn load(versions: &Path, ids: &[String]) -> Result<HashMap<String, String>> {
         });
         if pending.is_empty() {
             break;
+        }
+    }
+    // Keep small, validated PNGs and known misses. Never hold the lock during ZIP I/O.
+    if let Ok(mut guard) = TEXTURES.lock() {
+        if let Some(cache) = guard.as_mut().filter(|c| c.jars == jars) {
+            for name in requested {
+                let value = textures.get(&name);
+                if (!complete && value.is_none()) || cache.values.contains_key(&name) {
+                    continue;
+                }
+                let bytes = value.map_or(0, String::len);
+                if cache.bytes + bytes > 8 * 1024 * 1024 || cache.values.len() >= 4096 {
+                    cache.values.clear();
+                    cache.bytes = 0;
+                }
+                cache.bytes += bytes;
+                cache.values.insert(name, value.cloned());
+            }
         }
     }
     Ok(textures)
@@ -125,7 +193,8 @@ pub(crate) async fn get_block_textures(
         return Err("Too many block IDs".into());
     }
     let versions = store.minecraft.join("versions");
-    tokio::task::spawn_blocking(move || load(&versions, &block_ids))
+    let preferred = store.lock()?.profile.prefs.version.clone();
+    tokio::task::spawn_blocking(move || load_for_version(&versions, &block_ids, &preferred))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
@@ -135,6 +204,30 @@ pub(crate) async fn get_block_textures(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn changing_active_version_selects_the_right_texture() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        for (version, value) in [("old", 0), ("new", 255)] {
+            let folder = tmp.path().join(version);
+            fs::create_dir(&folder)?;
+            let mut zip = zip::ZipWriter::new(fs::File::create(folder.join("client.jar"))?);
+            zip.start_file(
+                "assets/minecraft/textures/block/stone.png",
+                zip::write::SimpleFileOptions::default(),
+            )?;
+            png::Encoder::new(&mut zip, 16, 16)
+                .write_header()?
+                .write_image_data(&[value; 256])?;
+            zip.finish()?;
+        }
+        let read = |version| load_for_version(tmp.path(), &["minecraft:stone".into()], version);
+        let old = read("old")?;
+        let new = read("new")?;
+        assert_ne!(old["stone"], new["stone"]);
+        assert_eq!(old, read("old")?);
+        Ok(())
+    }
 
     #[test]
     fn missing_and_local_jars() -> Result<()> {
@@ -173,6 +266,9 @@ mod tests {
         let result = load(dir.path(), &ids)?;
         assert_eq!(result.len(), 4);
         assert_eq!(STANDARD.decode(&result["grass_block_top"])?, png);
+        assert_eq!(load(dir.path(), &ids)?, result);
+        fs::write(version.join("test.jar"), b"replaced")?;
+        assert!(load(dir.path(), &ids)?.is_empty());
         Ok(())
     }
 

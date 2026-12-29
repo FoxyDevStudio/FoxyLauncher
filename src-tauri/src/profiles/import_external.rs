@@ -248,8 +248,17 @@ fn scan_folder(root: &Path, label: &str, scan: &mut Scan) -> Result<()> {
 }
 
 #[tauri::command]
-pub(crate) async fn scan_external_launchers(manual: Option<bool>) -> crate::Result<Scan> {
-    tauri::async_runtime::spawn_blocking(move || -> Result<Scan> {
+pub(crate) async fn scan_external_launchers(
+    window: tauri::Window,
+    store: State<'_, Store>,
+    grants: State<'_, super::drops::Grants>,
+    manual: Option<bool>,
+) -> crate::Result<Scan> {
+    if window.label() != "main" {
+        return Err("Wrong window".into());
+    }
+    let instance = store.lock()?.profile.prefs.instance.clone();
+    let scan = tauri::async_runtime::spawn_blocking(move || -> Result<Scan> {
         let mut scan = Scan::default();
         if manual == Some(true) {
             if let Some(root) = rfd::FileDialog::new().set_title("instances").pick_folder() {
@@ -280,7 +289,11 @@ pub(crate) async fn scan_external_launchers(manual: Option<bool>) -> crate::Resu
     })
     .await
     .map_err(|e| e.to_string())?
-    .map_err(|e| format!("{e:#}"))
+    .map_err(|e| format!("{e:#}"))?;
+    for item in &scan.items {
+        grants.issue(&item.source_path, &instance, "external");
+    }
+    Ok(scan)
 }
 
 fn copy_instance(root: &Path, plan: Plan, name: &str, mut progress: impl FnMut(u8)) -> Result<()> {
@@ -389,6 +402,8 @@ fn import_source(
 
 #[tauri::command]
 pub(crate) async fn import_external_instance(
+    window: tauri::Window,
+    grants: State<'_, super::drops::Grants>,
     app: AppHandle,
     store: State<'_, Store>,
     source_path: PathBuf,
@@ -396,6 +411,12 @@ pub(crate) async fn import_external_instance(
 ) -> crate::Result<()> {
     {
         let mut state = store.lock()?;
+        grants.take(
+            window.label(),
+            &source_path,
+            &state.profile.prefs.instance,
+            "external",
+        )?;
         if state.busy {
             return Err("busy".into());
         }

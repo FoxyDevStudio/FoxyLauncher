@@ -228,6 +228,23 @@ fn idle(app: &AppHandle) -> Result<()> {
     Ok(())
 }
 
+fn append_chunk(bytes: &mut Vec<u8>, chunk: &[u8], size: u64) -> Result<()> {
+    ensure!(
+        size.saturating_sub(bytes.len() as u64) >= chunk.len() as u64,
+        "update_size"
+    );
+    bytes.extend_from_slice(chunk);
+    Ok(())
+}
+
+fn check_download(bytes: &[u8], size: u64, digest: &str) -> Result<()> {
+    ensure!(
+        bytes.len() as u64 == size && format!("{:x}", Sha256::digest(bytes)) == digest,
+        "update_digest"
+    );
+    Ok(())
+}
+
 async fn install(app: &AppHandle, installed: &Installed, expected: Offer) -> Result<()> {
     idle(app)?;
     if expected.repo.is_empty() {
@@ -265,18 +282,14 @@ async fn install(app: &AppHandle, installed: &Installed, expected: Offer) -> Res
         .await
         .map_err(reqwest::Error::without_url)?
     {
-        ensure!(bytes.len() + chunk.len() <= size as usize, "update_size");
-        bytes.extend_from_slice(&chunk);
+        append_chunk(&mut bytes, &chunk, size)?;
         let percent = (bytes.len() as u64 * 100 / size) as u8;
         if percent > progress {
             progress = percent;
             let _ = app.emit("launcher-update-progress", percent);
         }
     }
-    ensure!(
-        bytes.len() == size as usize && format!("{:x}", Sha256::digest(&bytes)) == expected.digest,
-        "update_digest"
-    );
+    check_download(&bytes, size, &expected.digest)?;
     idle(app)?;
     // Tauri verifies the publisher signature and signed version before starting NSIS.
     update.install(bytes)?;
@@ -394,6 +407,20 @@ mod tests {
             .context("missing legacy release")?;
         check_legacy_manifest(&update, &old)?;
         assert!(old.download(|_, _| {}, || {}).await? == bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn reject_partial_excess_and_corrupt_update() -> Result<()> {
+        let digest = format!("{:x}", Sha256::digest(b"abc"));
+        let mut bytes = Vec::new();
+        append_chunk(&mut bytes, b"ab", 3)?;
+        assert!(check_download(&bytes, 3, &digest).is_err());
+        assert!(append_chunk(&mut bytes, b"cd", 3).is_err());
+        append_chunk(&mut bytes, b"c", 3)?;
+        check_download(&bytes, 3, &digest)?;
+        bytes[0] = 0;
+        assert!(check_download(&bytes, 3, &digest).is_err());
         Ok(())
     }
 

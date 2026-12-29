@@ -1,4 +1,5 @@
 use super::*;
+use futures_util::{stream, StreamExt, TryStreamExt};
 use sha1::{Digest, Sha1};
 use std::future::Future;
 use std::io::{self, Cursor, Read};
@@ -115,12 +116,18 @@ impl Plan {
                 continue;
             };
             let project = field(v, "project_id")?.to_owned();
-            let published = chrono::DateTime::parse_from_rfc3339(field(v, "date_published")?)?;
+            let published = time::OffsetDateTime::parse(
+                field(v, "date_published")?,
+                &time::format_description::well_known::Rfc3339,
+            )?;
             self.projects.insert(name.clone(), project.clone());
             if let Some(prev) = roots.get_mut(&project) {
                 let other = &versions[&self.hashes[prev]];
                 if published
-                    > chrono::DateTime::parse_from_rfc3339(field(other, "date_published")?)?
+                    > time::OffsetDateTime::parse(
+                        field(other, "date_published")?,
+                        &time::format_description::well_known::Rfc3339,
+                    )?
                 {
                     self.report
                         .duplicates
@@ -172,8 +179,9 @@ impl Plan {
     }
 
     // Work only on a private copy. A failed download or a collision leaves the live folder intact.
-    pub async fn stage(&self, dir: &Path) -> Result<()> {
-        self.verify(dir.to_owned()).await?;
+    pub async fn stage(&self, dir: &Path, copied: BTreeMap<String, String>) -> Result<()> {
+        // The private copy was hashed while writing. The caller rechecks the live folder at commit.
+        ensure!(copied == self.hashes, "Mods changed, preview again");
         let mut map = registry(dir)?;
         map.extend(self.projects.clone());
         for name in &self.replaced {
@@ -262,9 +270,56 @@ fn reachable(roots: &Registry, edges: &BTreeMap<String, Vec<String>>) -> HashSet
     keep
 }
 
+// Scoped to one audit and one game/loader pair. Empty results count as hits.
+type Projects = BTreeMap<String, Vec<Value>>;
+
+async fn load_projects<F: Future<Output = Result<Vec<Value>>>>(
+    projects: &mut Projects,
+    mut ids: Vec<String>,
+    fetch: impl Fn(String) -> F,
+) -> Result<()> {
+    ids.sort_unstable();
+    ids.dedup();
+    ids.retain(|id| !projects.contains_key(id));
+    let mut pending = stream::iter(ids)
+        .map(|id| {
+            let request = fetch(id.clone());
+            async move { Ok::<_, anyhow::Error>((id, request.await?)) }
+        })
+        .buffer_unordered(4);
+    while let Some((id, mut versions)) = pending.try_next().await? {
+        for version in &mut versions {
+            // Avoid retaining changelogs for every historical release of every mod.
+            if let Some(fields) = version.as_object_mut() {
+                fields.retain(|key, _| {
+                    matches!(
+                        key.as_str(),
+                        "project_id" | "id" | "date_published" | "dependencies" | "files"
+                    )
+                });
+            }
+        }
+        projects.insert(id, versions);
+    }
+    Ok(())
+}
+
+async fn fetch_projects(
+    http: &Client,
+    p: &Preferences,
+    projects: &mut Projects,
+    ids: Vec<String>,
+) -> Result<()> {
+    load_projects(projects, ids, |id| async move {
+        compatible_versions(http, &p.version, &p.loader, &id).await
+    })
+    .await
+}
+
 async fn dependencies(
     http: &Client,
     p: &Preferences,
+    projects: &mut Projects,
     roots: &Registry,
     selected: &mut BTreeMap<String, Value>,
     verified: &HashSet<(String, String)>,
@@ -274,6 +329,7 @@ async fn dependencies(
     let mut edges = BTreeMap::new();
     let mut pins = Registry::new();
     let mut missing = HashSet::new();
+    let mut exact_versions = BTreeMap::new();
     while let Some(project) = queue.pop_front() {
         let Some(version) = selected.get(&project) else {
             continue;
@@ -283,6 +339,17 @@ async fn dependencies(
             .as_array()
             .context("Missing Modrinth dependencies")?
             .clone();
+        // Fetch independent missing libraries together, but resolve pins in their original order.
+        let needed = deps
+            .iter()
+            .filter(|d| d["dependency_type"] == "required")
+            .filter_map(|d| d["project_id"].as_str())
+            .filter(|&id| {
+                !selected.contains_key(id) && !disabled.contains(id) && !missing.contains(id)
+            })
+            .map(str::to_owned)
+            .collect();
+        fetch_projects(http, p, projects, needed).await?;
         let mut required = Vec::new();
         let mut unavailable = false;
         for dep in deps.iter().filter(|d| d["dependency_type"] == "required") {
@@ -293,15 +360,18 @@ async fn dependencies(
                 let ver = pin
                     .filter(|s| valid_id(s))
                     .context("Missing dependency ID")?;
-                exact = Some(
-                    http.get(format!("{API}/version/{ver}"))
+                if !exact_versions.contains_key(ver) {
+                    let version = http
+                        .get(format!("{API}/version/{ver}"))
                         .send()
                         .await?
                         .error_for_status()?
                         .json::<Value>()
-                        .await?,
-                );
-                id = exact.as_ref().and_then(|v| v["project_id"].as_str());
+                        .await?;
+                    exact_versions.insert(ver.to_owned(), version);
+                }
+                exact = exact_versions.get(ver);
+                id = exact.and_then(|v| v["project_id"].as_str());
             }
             let id = id.context("Missing project ID")?.to_owned();
             required.push(id.clone());
@@ -338,11 +408,14 @@ async fn dependencies(
             let candidate = match exact {
                 Some(v) => Some(v)
                     .filter(|v| supports(v, &p.version, &p.loader) && v["id"] == dep["version_id"]),
-                None => compatible_version(http, &p.version, &p.loader, &id, pin).await?,
+                None => {
+                    fetch_projects(http, p, projects, vec![id.clone()]).await?;
+                    select_version(&projects[&id], pin)
+                }
             };
             if let Some(v) = candidate {
                 missing.remove(&id);
-                selected.insert(id.clone(), v);
+                selected.insert(id.clone(), v.clone());
                 queue.push_back(id);
             } else {
                 // An unavailable pin excludes its parent, even when a different version exists.
@@ -404,7 +477,9 @@ struct FabricInfo {
 
 impl FabricInfo {
     fn supports_java(&self, java: &str) -> bool {
-        self.java_preds.iter().all(|pred| accepts_version(pred, java))
+        self.java_preds
+            .iter()
+            .all(|pred| accepts_version(pred, java))
     }
 }
 
@@ -511,17 +586,14 @@ fn audit_client() -> Result<Client> {
         .build()?)
 }
 
-fn newest(mut versions: Vec<Value>, current: &str) -> Vec<Value> {
-    versions.retain(|v| v["id"] != current);
+fn newest(choices: &[Value], current: &str) -> Vec<Value> {
+    let mut versions: Vec<_> = choices.iter().filter(|v| v["id"] != current).collect();
     versions.sort_by_cached_key(|v| {
-        std::cmp::Reverse(
-            v["date_published"]
-                .as_str()
-                .and_then(|date| chrono::DateTime::parse_from_rfc3339(date).ok()),
-        )
+        std::cmp::Reverse(v["date_published"].as_str().and_then(|date| {
+            time::OffsetDateTime::parse(date, &time::format_description::well_known::Rfc3339).ok()
+        }))
     });
-    versions.truncate(5);
-    versions
+    versions.into_iter().take(5).cloned().collect()
 }
 
 async fn inspect_candidate(http: &Client, version: &Value, cache: &Path) -> Result<FabricInfo> {
@@ -556,6 +628,7 @@ async fn inspect_candidate(http: &Client, version: &Value, cache: &Path) -> Resu
 async fn modrinth_candidate(
     http: &Client,
     p: &Preferences,
+    projects: &tokio::sync::Mutex<&mut Projects>,
     conflict: Conflict,
     cache: &Path,
     app: Option<&AppHandle>,
@@ -566,8 +639,11 @@ async fn modrinth_candidate(
             format!("Modrinth: {}...", conflict.id),
         );
     }
-    let versions = compatible_versions(http, &p.version, &p.loader, &conflict.project).await?;
-    let versions = newest(versions, &conflict.current);
+    let versions = {
+        let mut index = projects.lock().await;
+        fetch_projects(http, p, &mut index, vec![conflict.project.clone()]).await?;
+        newest(&index[&conflict.project], &conflict.current)
+    };
     let mut failure = None;
     for (i, version) in versions.iter().enumerate() {
         if let Some(app) = app {
@@ -773,14 +849,20 @@ pub(crate) async fn analyze(
     let roots = plan.group(&versions, migrate)?;
     let mut selected = BTreeMap::new();
     if p.loader != "vanilla" {
+        let mut projects = Projects::new();
+        let mut needed = Vec::new();
         for (id, name) in &roots {
             let old = &versions[&plan.hashes[name]];
             if !migrate && supports(old, &p.version, &p.loader) {
                 selected.insert(id.clone(), old.clone());
-            } else if let Some(v) =
-                compatible_version(&http, &p.version, &p.loader, id, None).await?
-            {
-                selected.insert(id.clone(), v);
+            } else {
+                needed.push(id.clone());
+            }
+        }
+        fetch_projects(&http, p, &mut projects, needed).await?;
+        for (id, choices) in &projects {
+            if let Some(version) = select_version(choices, None) {
+                selected.insert(id.clone(), version.clone());
             }
         }
         let mut verified = HashSet::new();
@@ -798,8 +880,9 @@ pub(crate) async fn analyze(
                 .map(|(id, name)| (id.clone(), name.clone()))
                 .collect();
             let cache = tempfile::tempdir()?;
+            let candidates = tokio::sync::Mutex::new(&mut projects);
             verified = fabric_fix(p, &dir, &installed, &mut selected, |conflict| {
-                modrinth_candidate(&http, p, conflict, cache.path(), app)
+                modrinth_candidate(&http, p, &candidates, conflict, cache.path(), app)
             })
             .await?;
             plan.inspected = Some(cache);
@@ -809,7 +892,16 @@ pub(crate) async fn analyze(
                     .filter(|id| !selected.contains_key(id)),
             );
         }
-        dependencies(&http, p, &roots, &mut selected, &verified, &disabled).await?;
+        dependencies(
+            &http,
+            p,
+            &mut projects,
+            &roots,
+            &mut selected,
+            &verified,
+            &disabled,
+        )
+        .await?;
     }
     if !migrate && matches!(p.loader.as_str(), "fabric" | "neoforge") {
         let unknown: HashSet<_> = plan
@@ -849,6 +941,101 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn project_requests_are_bounded_and_empty_results_are_reused() -> Result<()> {
+        use std::cell::Cell;
+        let active = Cell::new(0);
+        let peak = Cell::new(0);
+        let calls = Cell::new(0);
+        let ids: Vec<_> = (0..36).map(|i| (i % 12).to_string()).collect();
+        let mut projects = Projects::new();
+        for _ in 0..2 {
+            load_projects(&mut projects, ids.clone(), |id| {
+                let active = &active;
+                let peak = &peak;
+                let calls = &calls;
+                async move {
+                    calls.set(calls.get() + 1);
+                    active.set(active.get() + 1);
+                    peak.set(peak.get().max(active.get()));
+                    tokio::task::yield_now().await;
+                    active.set(active.get() - 1);
+                    if id == "0" {
+                        return Ok(Vec::new());
+                    }
+                    Ok(vec![
+                        json!({"id":"old","date_published":"2024"}),
+                        json!({"id":"new","date_published":"2025"}),
+                    ])
+                }
+            })
+            .await?;
+        }
+        assert_eq!(calls.get(), 12);
+        assert_eq!(peak.get(), 4);
+        assert_eq!(active.get(), 0);
+        assert!(select_version(&projects["0"], None).is_none());
+        assert_eq!(select_version(&projects["1"], None).unwrap()["id"], "new");
+        assert_eq!(
+            select_version(&projects["1"], Some("old")).unwrap()["id"],
+            "old"
+        );
+        assert!(select_version(&projects["1"], Some("missing")).is_none());
+        let failed = load_projects(&mut projects, vec!["retry".into()], |_| async {
+            anyhow::bail!("unavailable")
+        })
+        .await;
+        assert!(failed.is_err() && !projects.contains_key("retry"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cached_dependencies_obey_exact_pins_and_drop_unavailable_roots() -> Result<()> {
+        let mut projects = Projects::from([
+            (
+                "A".into(),
+                vec![
+                    json!({"id":"old","date_published":"2024","dependencies":[]}),
+                    json!({"id":"new","date_published":"2025","dependencies":[]}),
+                ],
+            ),
+            ("B".into(), vec![]),
+        ]);
+        let roots = Registry::from([
+            ("one".into(), "one.jar".into()),
+            ("two".into(), "two.jar".into()),
+        ]);
+        let mut selected = BTreeMap::from([
+            (
+                "one".into(),
+                json!({"id":"one1","dependencies":[
+                    {"project_id":"A","version_id":"old","dependency_type":"required"}
+                ]}),
+            ),
+            (
+                "two".into(),
+                json!({"id":"two1","dependencies":[
+                    {"project_id":"A","version_id":"old","dependency_type":"required"},
+                    {"project_id":"B","dependency_type":"required"}
+                ]}),
+            ),
+        ]);
+        dependencies(
+            &audit_client()?,
+            &Preferences::default(),
+            &mut projects,
+            &roots,
+            &mut selected,
+            &HashSet::new(),
+            &HashSet::new(),
+        )
+        .await?;
+        assert!(selected.contains_key("one"));
+        assert!(!selected.contains_key("two"));
+        assert_eq!(selected["A"]["id"], "old");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn duplicates_and_unknowns() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let dir = tmp.path();
@@ -885,7 +1072,11 @@ mod tests {
         };
         assert_eq!(plan.group(&versions, false)?["P"], "new.jar");
         assert_eq!(plan.report.duplicates.len(), 2);
-        plan.stage(dir).await?;
+        fs::write(dir.join("old.jar"), b"xyz")?;
+        assert!(plan.stage(dir, scan(dir)?).await.is_err());
+        assert_eq!(fs::read(dir.join("old.jar"))?, b"xyz");
+        fs::write(dir.join("old.jar"), b"abc")?;
+        plan.stage(dir, scan(dir)?).await?;
         assert_eq!(fs::read(dir.join("old.jar.disabled"))?, b"preserved");
         assert_eq!(fs::read(dir.join("old-1.jar.disabled"))?, b"abc");
         assert!(dir.join("new.jar").exists() && dir.join("local.jar").exists());
@@ -944,10 +1135,7 @@ mod tests {
             "needs.jar",
             r#"{"id":"needs-c2me","version":"1.0","depends":{"c2me-opts-natives-math":"*"}}"#,
         )?;
-        jar(
-            "plain.jar",
-            r#"{"id":"base","version":"1.0","depends":{}}"#,
-        )?;
+        jar("plain.jar", r#"{"id":"base","version":"1.0","depends":{}}"#)?;
         let roots = Registry::from([
             ("C2ME".into(), "c2me.jar".into()),
             ("NEEDS".into(), "needs.jar".into()),
@@ -1014,7 +1202,7 @@ mod tests {
             })
             .collect();
         all.push(json!({"id":"other","date_published":"2026-01-06T01:00:00+03:00"}));
-        let versions = newest(all, "7");
+        let versions = newest(&all, "7");
         assert_eq!(
             versions
                 .iter()
@@ -1234,20 +1422,20 @@ mod tests {
         let plan = analyze(dir.to_owned(), &p, false, None).await?;
         assert_eq!(plan.report.duplicates.len(), 1);
         assert!(!plan.report.dependencies.is_empty());
-        plan.stage(dir).await?;
+        plan.stage(dir, scan(dir)?).await?;
         let before = scan(dir)?;
         p.version = "1.20.1".into();
         let migration = analyze(dir.to_owned(), &p, true, None).await?;
         assert_eq!(before, scan(dir)?);
         assert!(!migration.report.updated.is_empty());
-        migration.stage(dir).await?;
+        migration.stage(dir, scan(dir)?).await?;
         let checked = analyze(dir.to_owned(), &p, false, None).await?;
         assert!(checked.report.incompatible.is_empty() && checked.downloads.is_empty());
         p.loader = "vanilla".into();
         let vanilla = analyze(dir.to_owned(), &p, true, None).await?;
         assert!(vanilla.report.ready.is_empty());
         assert_eq!(vanilla.report.incompatible.len(), scan(dir)?.len());
-        vanilla.stage(dir).await?;
+        vanilla.stage(dir, scan(dir)?).await?;
         assert!(scan(dir)?.is_empty());
         Ok(())
     }

@@ -192,14 +192,18 @@ async fn compatible_version(
     version: Option<&str>,
 ) -> Result<Option<Value>> {
     let versions = compatible_versions(http, game, loader, project).await?;
-    Ok(versions
-        .into_iter()
+    Ok(select_version(&versions, version).cloned())
+}
+
+fn select_version<'a>(versions: &'a [Value], version: Option<&str>) -> Option<&'a Value> {
+    versions
+        .iter()
         .filter(|v| version.is_none_or(|id| v["id"] == id))
         .max_by(|a, b| {
             a["date_published"]
                 .as_str()
                 .cmp(&b["date_published"].as_str())
-        }))
+        })
 }
 
 async fn compatible_versions(
@@ -302,14 +306,20 @@ fn mods_dir(root: &Path, p: &Preferences) -> Result<PathBuf> {
     Ok(dir)
 }
 
-// Identify manually copied mods without trusting the filename or running a JAR.
+// Inspect every supported manifest. Modrinth's filename registry can outlive a manual replacement.
 fn identify_mod(path: &Path) -> Option<String> {
+    identify_manifest(fs::File::open(path).ok()?)
+}
+
+fn identify_manifest(input: fs::File) -> Option<String> {
     use std::io::Read;
-    let mut archive = zip::ZipArchive::new(fs::File::open(path).ok()?).ok()?;
-    for (name, key) in [
-        ("fabric.mod.json", "id"),
-        ("META-INF/neoforge.mods.toml", "modId"),
-        ("META-INF/mods.toml", "modId"),
+    let mut archive = zip::ZipArchive::new(input).ok()?;
+    let mut project = None;
+    for name in [
+        "fabric.mod.json",
+        "quilt.mod.json",
+        "META-INF/neoforge.mods.toml",
+        "META-INF/mods.toml",
     ] {
         let Ok(entry) = archive.by_name(name) else {
             continue;
@@ -318,30 +328,76 @@ fn identify_mod(path: &Path) -> Option<String> {
             continue;
         }
         let mut text = String::new();
-        entry.take(1024 * 1024).read_to_string(&mut text).ok()?;
-        let data: Value = if key == "id" {
-            serde_json::from_str(&text).ok()?
+        if entry.take(1024 * 1024).read_to_string(&mut text).is_err() {
+            continue;
+        }
+        let forge = name.ends_with(".toml");
+        let data: Option<Value> = if forge {
+            toml::from_str(&text).ok()
         } else {
-            let meta: Value = toml::from_str(&text).ok()?;
-            meta["mods"][0].clone()
+            serde_json::from_str(&text).ok()
         };
-        if let Some(project) = litematica::project(&data[key], key == "modId") {
-            return Some(project.into());
-        }
-        if data[key] == "e4mc" || data[key] == "e4mc_minecraft" {
-            return Some(E4MC.into());
-        }
-        if data[key] == "offlinelan" {
-            return Some(OFFLINE_LAN.into());
-        }
-        if data[key] == "distanthorizons" {
-            return Some(DISTANT_HORIZONS.into());
-        }
-        if let Some((_, project)) = RECOMMENDED.iter().find(|(id, _)| data[key] == *id) {
-            return Some((*project).into());
+        let Some(data) = data else { continue };
+        let entries = if forge {
+            let Some(list) = data["mods"].as_array() else {
+                continue;
+            };
+            list.as_slice()
+        } else if name == "quilt.mod.json" {
+            std::slice::from_ref(&data["quilt_loader"])
+        } else {
+            std::slice::from_ref(&data)
+        };
+        for entry in entries {
+            let id = &entry[if forge { "modId" } else { "id" }];
+            if id == "e4mc" || id == "e4mc_minecraft" {
+                return Some(E4MC.into());
+            }
+            project = project.or_else(|| match id.as_str()? {
+                "offlinelan" => Some(OFFLINE_LAN),
+                "distanthorizons" => Some(DISTANT_HORIZONS),
+                _ => litematica::project(id, forge)
+                    .or_else(|| RECOMMENDED.iter().find(|(k, _)| id == *k).map(|(_, p)| *p)),
+            });
         }
     }
-    None
+    project.map(String::from)
+}
+
+// Display cache only. Launch decisions always read active JARs again.
+fn listed_project(path: &Path, meta: &fs::Metadata) -> Option<String> {
+    struct Entry {
+        modified: std::time::SystemTime,
+        size: u64,
+        project: Option<String>,
+    }
+    static INDEX: std::sync::Mutex<BTreeMap<PathBuf, Entry>> =
+        std::sync::Mutex::new(BTreeMap::new());
+    let Ok(modified) = meta.modified() else {
+        return identify_mod(path);
+    };
+    if let Ok(index) = INDEX.lock() {
+        if let Some(item) = index.get(path) {
+            if item.modified == modified && item.size == meta.len() {
+                return item.project.clone();
+            }
+        }
+    }
+    let project = identify_mod(path);
+    if let Ok(mut index) = INDEX.lock() {
+        if index.len() >= 4096 {
+            index.clear();
+        }
+        index.insert(
+            path.into(),
+            Entry {
+                modified,
+                size: meta.len(),
+                project: project.clone(),
+            },
+        );
+    }
+    project
 }
 
 fn zip_name(name: &str) -> Result<&str> {
@@ -439,8 +495,8 @@ fn content_files(dir: &Path, shaders: bool) -> Result<Vec<(String, Option<String
         }
         let key = file.strip_suffix(".disabled").unwrap_or(&file);
         let mut id = map.get(key).cloned();
-        if !shaders && id.is_none() {
-            id = identify_mod(&entry.path());
+        if !shaders && (id.is_none() || id.as_deref() == Some(E4MC)) {
+            id = listed_project(&entry.path(), &entry.metadata()?);
         }
         files.push((file, id));
     }
@@ -453,8 +509,10 @@ pub(crate) async fn list_mods(
     store: State<'_, Store>,
 ) -> crate::Result<Vec<(String, Option<String>)>> {
     let prefs = store.lock()?.profile.prefs.clone();
-    mods_dir(&store.minecraft, &prefs)
-        .and_then(|dir| content_files(&dir, false))
+    let dir = mods_dir(&store.minecraft, &prefs).map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || content_files(&dir, false))
+        .await
+        .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
 }
 
@@ -824,10 +882,30 @@ async fn install_jars(
         }
     }
     download::batch(progress, http, files).await?;
-    for (src, dest) in enable {
-        fs::rename(src, dest)?;
+    commit_jars(&enable, || save(dir, &map))
+}
+
+fn commit_jars(files: &[(PathBuf, PathBuf)], save: impl FnOnce() -> Result<()>) -> Result<()> {
+    let mut moved = 0;
+    let result = (|| {
+        for (src, dest) in files {
+            ensure!(!dest.try_exists()?, "Mod already exists");
+            fs::rename(src, dest)?;
+            moved += 1;
+        }
+        save()
+    })();
+    if let Err(cause) = result {
+        let mut failed = false;
+        for (src, dest) in files[..moved].iter().rev() {
+            failed |= fs::rename(dest, src).is_err();
+        }
+        if failed {
+            return Err(cause.context("Could not roll back all mod changes"));
+        }
+        return Err(cause);
     }
-    save(dir, &map)
+    Ok(())
 }
 
 pub(crate) fn unpack(path: &Path, dir: &Path) -> Result<Value> {
@@ -871,6 +949,38 @@ pub(crate) fn unpack(path: &Path, dir: &Path) -> Result<Value> {
     Ok(index)
 }
 
+pub(crate) fn pack_client() -> Result<Client> {
+    Ok(download::builder()
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() < 5 && pack_mirror(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.error("Unsupported pack redirect")
+            }
+        }))
+        .build()?)
+}
+
+fn pack_mirror(u: &Url) -> bool {
+    u.scheme() == "https"
+        && u.port().is_none()
+        && u.username().is_empty()
+        && u.password().is_none()
+        && matches!(
+            u.host_str(),
+            Some(
+                "cdn.modrinth.com"
+                    | "github.com"
+                    | "raw.githubusercontent.com"
+                    | "release-assets.githubusercontent.com"
+                    | "objects.githubusercontent.com"
+                    | "gitlab.com"
+                    | "cdn.discordapp.com"
+                    | "resources.download.minecraft.net"
+            )
+        )
+}
+
 fn pack_files(index: &Value, dir: &Path) -> Result<Vec<(download::File, PathBuf)>> {
     let mut files = Vec::new();
     let mut paths = HashSet::new();
@@ -895,25 +1005,7 @@ fn pack_files(index: &Value, dir: &Path) -> Result<Vec<(download::File, PathBuf)
             .context("downloads")?
             .iter()
             .filter_map(Value::as_str)
-            .find(|s| {
-                Url::parse(s).is_ok_and(|u| {
-                    u.scheme() == "https"
-                        && u.port().is_none()
-                        && u.username().is_empty()
-                        && u.password().is_none()
-                        && matches!(
-                            u.host_str(),
-                            Some(
-                                "cdn.modrinth.com"
-                                    | "github.com"
-                                    | "raw.githubusercontent.com"
-                                    | "gitlab.com"
-                                    | "cdn.discordapp.com"
-                                    | "resources.download.minecraft.net"
-                            )
-                        )
-                })
-            })
+            .find(|s| Url::parse(s).is_ok_and(|u| pack_mirror(&u)))
             .context("No supported download mirror")?;
         files.push((
             download::File {
@@ -978,13 +1070,12 @@ async fn install_pack(
         loader: p.loader.clone(),
         build: build.into(),
     };
-    populate_pack(http, &index, temp.path(), progress).await?;
+    populate_pack(&index, temp.path(), progress).await?;
     fs::rename(temp.path(), dest)?;
     Ok(pack)
 }
 
 pub(crate) async fn populate_pack(
-    http: &Client,
     index: &Value,
     dir: &Path,
     progress: impl Fn(u8) -> Result<()>,
@@ -1012,7 +1103,7 @@ pub(crate) async fn populate_pack(
             map.insert(name.into(), project.into());
         }
     }
-    download::batch(progress, http, files).await?;
+    download::batch(progress, &pack_client()?, files).await?;
     let base = dir.to_owned();
     tokio::task::spawn_blocking(move || crate::archive::check_content(&base)).await??;
     if mods.is_dir() {
@@ -1123,23 +1214,90 @@ async fn install_shader(
 const E4MC: &str = "qANg5Jrr";
 const OFFLINE_LAN: &str = "pimmstPB";
 
-fn enabled_public_tunnel(name: &str, project: Option<&str>) -> bool {
-    name.to_ascii_lowercase().ends_with(".jar") && project == Some(E4MC)
-}
-
 #[derive(Serialize, Deserialize, PartialEq)]
 pub(crate) struct ModConflict {
     directory: PathBuf,
     instance: String,
     file: String,
+    digest: String,
 }
 
-pub(crate) fn check_no_public_tunnel(root: &Path, prefs: &Preferences) -> Result<()> {
+pub(crate) async fn check_no_public_tunnel(root: &Path, prefs: &Preferences) -> Result<()> {
     ensure!(
-        prepare_offline_play(root, prefs, None)?.is_none(),
+        preflight(root, prefs, None).await?.is_none(),
         "Disable e4mc in this profile before playing: offline accounts cannot host publicly"
     );
     Ok(())
+}
+
+pub(super) async fn preflight(
+    root: &Path,
+    prefs: &Preferences,
+    confirmed: Option<ModConflict>,
+) -> Result<Option<ModConflict>> {
+    let root = root.to_owned();
+    let prefs = prefs.clone();
+    tokio::task::spawn_blocking(move || prepare_offline_play(&root, &prefs, confirmed.as_ref()))
+        .await?
+}
+
+fn tunnel_digest(path: &Path) -> Result<Option<String>> {
+    use sha2::{Digest, Sha256};
+    use std::io::Seek;
+    let mut file = fs::File::open(path)?;
+    if identify_manifest(file.try_clone()?).as_deref() != Some(E4MC) {
+        return Ok(None);
+    }
+    file.rewind()?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash)?;
+    Ok(Some(format!("{:x}", hash.finalize())))
+}
+
+fn active_tunnels(dir: &Path) -> Result<Vec<(String, String)>> {
+    if !dir.try_exists()? {
+        return Ok(Vec::new());
+    }
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".disabled") || jar(&name).is_err() || !entry.file_type()?.is_file() {
+            continue;
+        }
+        names.push(name);
+    }
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    names.sort_unstable();
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(8);
+    std::thread::scope(|scope| {
+        let mut scans = Vec::new();
+        for chunk in names.chunks(names.len().div_ceil(workers).max(8)) {
+            scans.push(
+                std::thread::Builder::new().spawn_scoped(scope, move || -> Result<_> {
+                    let mut hits = Vec::new();
+                    for name in chunk {
+                        if let Some(digest) = tunnel_digest(&dir.join(name))? {
+                            hits.push((name.clone(), digest));
+                        }
+                    }
+                    Ok(hits)
+                })?,
+            );
+        }
+        let mut result = Vec::new();
+        for scan in scans {
+            result.extend(
+                scan.join()
+                    .map_err(|_| anyhow::anyhow!("Mod scan failed"))??,
+            );
+        }
+        Ok(result)
+    })
 }
 
 /// Recompute the launch folder and mod list on confirmation, including for friend invites.
@@ -1153,14 +1311,12 @@ pub(super) fn prepare_offline_play(
     }
     let dir = mods_dir(root, prefs)?;
     crate::profiles::library::check(&dir)?;
-    for (name, project) in content_files(&dir, false)? {
-        if !enabled_public_tunnel(&name, project.as_deref()) {
-            continue;
-        }
+    for (name, digest) in active_tunnels(&dir)? {
         let conflict = ModConflict {
             directory: dir.clone(),
             instance: prefs.instance.clone(),
             file: name,
+            digest,
         };
         if confirmed != Some(&conflict) {
             return Ok(Some(conflict));
@@ -1169,7 +1325,14 @@ pub(super) fn prepare_offline_play(
         let src = dir.join(jar(&conflict.file)?);
         let dst = src.with_added_extension("disabled");
         crate::profiles::library::check(&src)?;
-        ensure!(!dst.try_exists()? && !dst.is_symlink(), "disabled_mod_exists");
+        ensure!(
+            tunnel_digest(&src)?.as_ref() == Some(&conflict.digest),
+            "Mod changed, try again"
+        );
+        ensure!(
+            !dst.try_exists()? && !dst.is_symlink(),
+            "disabled_mod_exists"
+        );
         fs::rename(src, dst)?;
     }
     Ok(None)
@@ -1281,17 +1444,118 @@ pub(crate) async fn install_modrinth_project(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mirror_policy_and_jar_rollback() -> Result<()> {
+        assert!(pack_mirror(&Url::parse(
+            "https://release-assets.githubusercontent.com/file"
+        )?));
+        for u in [
+            "https://cdn.modrinth.com.invalid/",
+            "http://github.com/",
+            "https://name@github.com/",
+            "https://github.com:8443/",
+            "https://127.0.0.1/",
+        ] {
+            assert!(!pack_mirror(&Url::parse(u)?));
+        }
+        let d = tempfile::tempdir()?;
+        let p = |n: &str| d.path().join(n);
+        fs::write(p("a.disabled"), b"existing")?;
+        let moves = [(p("a.disabled"), p("a")), (p("missing"), p("b"))];
+        assert!(commit_jars(&moves, || Ok(())).is_err());
+        assert!(commit_jars(&moves[..1], || anyhow::bail!("registry")).is_err());
+        assert_eq!(fs::read(p("a.disabled"))?, b"existing");
+        assert!(!p("a").exists());
+        Ok(())
+    }
     use super::*;
 
-    #[test]
-    fn disabled_tunnel_mod_does_not_block_normal_play() {
-        assert!(enabled_public_tunnel("multiplayer.jar", Some(E4MC)));
-        assert!(!enabled_public_tunnel("multiplayer.jar.disabled", Some(E4MC)));
-        assert!(!enabled_public_tunnel("unrelated.jar", Some(OFFLINE_LAN)));
+    fn write_mod(path: &Path, manifest: &str, data: &str) -> Result<()> {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(fs::File::create(path)?);
+        zip.start_file(manifest, zip::write::SimpleFileOptions::default())?;
+        zip.write_all(data.as_bytes())?;
+        zip.finish()?;
+        Ok(())
     }
 
     #[test]
-    fn e4mc_consent_only_disables_the_confirmed_mod_in_its_instance() -> Result<()> {
+    fn disabled_tunnel_mod_does_not_block_normal_play() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        write_mod(
+            &tmp.path().join("multiplayer.jar.disabled"),
+            "fabric.mod.json",
+            r#"{"id":"e4mc"}"#,
+        )?;
+        write_mod(
+            &tmp.path().join("unrelated.jar"),
+            "fabric.mod.json",
+            r#"{"id":"offlinelan"}"#,
+        )?;
+        assert!(active_tunnels(tmp.path())?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn stale_registry_cannot_hide_or_disable_replaced_jar() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let prefs = Preferences {
+            loader: "fabric".into(),
+            build: "0.20.1".into(),
+            ..Preferences::default()
+        };
+        let dir = mods_dir(tmp.path(), &prefs)?;
+        fs::create_dir_all(&dir)?;
+        let file = dir.join("current.jar");
+        save(
+            &dir,
+            &Registry::from([("current.jar".into(), OFFLINE_LAN.into())]),
+        )?;
+        write_mod(&file, "quilt.mod.json", r#"{"quilt_loader":{"id":"e4mc"}}"#)?;
+        let scan =
+            |consent: Option<&ModConflict>| prepare_offline_play(tmp.path(), &prefs, consent);
+        let first = scan(None)?.context("missing conflict")?;
+        write_mod(
+            &file,
+            "META-INF/mods.toml",
+            "[[mods]]\nmodId='other'\n[[mods]]\nmodId='e4mc_minecraft'",
+        )?;
+        let second = scan(Some(&first))?.context("replacement must ask again")?;
+        assert_ne!(second.digest, first.digest);
+        save(&dir, &Registry::from([("current.jar".into(), E4MC.into())]))?;
+        write_mod(&file, "fabric.mod.json", r#"{"id":"another"}"#)?;
+        assert!(scan(Some(&second))?.is_none());
+        assert!(file.is_file());
+        assert!(!file.with_added_extension("disabled").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn multiple_tunnels_ask_for_each_active_jar() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let prefs = Preferences {
+            loader: "fabric".into(),
+            build: "0.20.1".into(),
+            ..Preferences::default()
+        };
+        let dir = mods_dir(tmp.path(), &prefs)?;
+        fs::create_dir_all(&dir)?;
+        for name in ["z.jar", "a.JAR"] {
+            write_mod(&dir.join(name), "fabric.mod.json", r#"{"id":"e4mc"}"#)?;
+        }
+        let first = prepare_offline_play(tmp.path(), &prefs, None)?.context("first")?;
+        let last = prepare_offline_play(tmp.path(), &prefs, Some(&first))?.context("last")?;
+        assert!(dir
+            .join(&first.file)
+            .with_added_extension("disabled")
+            .is_file());
+        assert!(dir.join(&last.file).is_file());
+        assert!(prepare_offline_play(tmp.path(), &prefs, Some(&last))?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn e4mc_consent_only_disables_the_confirmed_mod_in_its_instance() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut prefs = Preferences {
             loader: "fabric".into(),
@@ -1303,7 +1567,11 @@ mod tests {
             let id = uuid::Uuid::new_v4().to_string();
             let dir = root.path().join("instances").join(&id).join("mods");
             fs::create_dir_all(&dir)?;
-            fs::write(dir.join("tunnel.jar"), b"original")?;
+            write_mod(
+                &dir.join("tunnel.jar"),
+                "fabric.mod.json",
+                r#"{"id":"e4mc"}"#,
+            )?;
             fs::write(dir.join("other.jar"), b"other")?;
             save(&dir, &Registry::from([("tunnel.jar".into(), E4MC.into())]))?;
             ids.push(id);
@@ -1313,8 +1581,9 @@ mod tests {
             prepare_offline_play(root.path(), p, consent)
         };
         let prompt = check(&prefs, None)?.context("Expected confirmation")?;
-        assert!(check_no_public_tunnel(root.path(), &prefs).is_err());
+        assert!(check_no_public_tunnel(root.path(), &prefs).await.is_err());
         let src = prompt.directory.join("tunnel.jar");
+        let original = fs::read(&src)?;
         let dst = src.with_added_extension("disabled");
         assert!(src.is_file() && !dst.exists());
         prefs.instance.clone_from(&ids[1]);
@@ -1327,9 +1596,9 @@ mod tests {
         fs::remove_file(&dst)?;
         assert!(check(&prefs, Some(&prompt))?.is_none());
         assert!(!src.exists());
-        assert_eq!(fs::read(&dst)?, b"original");
+        assert_eq!(fs::read(&dst)?, original);
         assert_eq!(fs::read(prompt.directory.join("other.jar"))?, b"other");
-        check_no_public_tunnel(root.path(), &prefs)?;
+        check_no_public_tunnel(root.path(), &prefs).await?;
         assert!(check(&prefs, Some(&prompt))?.is_none());
         assert!(dst.is_file());
         Ok(())
@@ -1705,18 +1974,37 @@ mod tests {
         let sodium_name = field(primary(&sodium)?, "filename")?.to_owned();
         install_jars(&http, &prefs, &dir, sodium, |_| Ok(())).await?;
         let before = fs::read(dir.join(&sodium_name))?;
+        let contents = || -> Result<std::collections::BTreeSet<String>> {
+            fs::read_dir(&dir)?
+                .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+                .collect()
+        };
+        let mut expected = std::collections::BTreeSet::from([
+            ".foxy.json".into(),
+            ".foxy.json.bak".into(),
+            sodium_name.clone(),
+        ]);
+        assert_eq!(contents()?, expected);
+        let registry_before = fs::read(dir.join(".foxy.json"))?;
         // Iris 1.8.7 requires an older branch of Sodium.
         let old = resolve(&http, &prefs, "YL57xq9U", Some("A99vfwJc")).await?;
         let result = install_jars(&http, &prefs, &dir, old, |_| Ok(())).await;
         assert!(result.is_err_and(|e| e.to_string().contains("Mod conflict")));
-        assert_eq!(fs::read_dir(&dir)?.count(), 2);
+        assert_eq!(contents()?, expected);
+        assert_eq!(fs::read(dir.join(".foxy.json"))?, registry_before);
+        assert_eq!(fs::read(dir.join(".foxy.json.bak"))?, registry_before);
         let iris = resolve(&http, &prefs, "YL57xq9U", Some("bAo1Qhte")).await?;
         let iris_name = field(primary(&iris)?, "filename")?.to_owned();
         install_jars(&http, &prefs, &dir, iris, |_| Ok(())).await?;
         assert_eq!(before, fs::read(dir.join(&sodium_name))?);
-        assert!(dir.join(iris_name).is_file());
+        assert!(dir.join(&iris_name).is_file());
         assert_eq!(registry(&dir)?.len(), 2);
-        assert_eq!(fs::read_dir(&dir)?.count(), 3);
+        expected.insert(iris_name);
+        assert_eq!(contents()?, expected);
+        assert_eq!(
+            fs::read(dir.join(".foxy.json"))?,
+            fs::read(dir.join(".foxy.json.bak"))?
+        );
         Ok(())
     }
 

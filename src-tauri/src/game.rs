@@ -106,8 +106,25 @@ pub(super) fn validate_settings(prefs: &crate::Preferences) -> crate::Result<()>
 #[tauri::command]
 pub(crate) async fn list_java(
     store: State<'_, Store>,
-) -> crate::Result<Vec<(u64, std::path::PathBuf, bool)>> {
+) -> crate::Result<Vec<(u64, std::path::PathBuf, bool, bool)>> {
     Ok(java::installed(&store.minecraft).await)
+}
+
+#[tauri::command]
+pub(crate) async fn trust_java(
+    path: std::path::PathBuf,
+    store: State<'_, Store>,
+) -> crate::Result<()> {
+    {
+        let mut state = store.lock()?;
+        if state.busy {
+            return Err("busy".into());
+        }
+        state.busy = true;
+    }
+    let result = java::approve(&store.minecraft, path).await;
+    store.lock()?.busy = false;
+    result.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -203,7 +220,7 @@ pub(crate) async fn run(
     optifine_jar: Option<&[u8]>,
 ) -> Result<()> {
     if play {
-        mods::check_no_public_tunnel(&store.minecraft, prefs)?;
+        mods::check_no_public_tunnel(&store.minecraft, prefs).await?;
     }
     run_session(app, store, prefs, play, optifine_jar, None).await
 }
@@ -233,7 +250,7 @@ async fn run_session(
     publish(app, "downloading", 0, id)?;
     let http = download::client()?;
     let root = &store.minecraft;
-    let mut game = install::prepare_profile(
+    let (mut game, runtime) = install::prepare_profile(
         |p| {
             publish(
                 app,
@@ -261,7 +278,10 @@ async fn run_session(
         if prefs.loader == "vanilla" { 96 } else { 73 },
         id,
     )?;
-    let exe = java::find(&http, root, major).await?;
+    let exe = match runtime {
+        Some(exe) => exe,
+        None => java::install(&http, root, major).await?,
+    };
     if prefs.loader != "vanilla" {
         publish(app, "downloading", 78, id)?;
         if let Some(bytes) = optifine_jar {
@@ -389,6 +409,16 @@ async fn run_session(
     }
 }
 
+// Until a separate authenticated transport exists, never use a peer address
+// supplied by IPC, presence, or a cached invitation.
+fn local_join(target: Option<&str>, world: bool) -> crate::Result<bool> {
+    match (world, target) {
+        (false, None) => Ok(false),
+        (false, Some("local")) => Ok(true),
+        _ => Err("Remote multiplayer is disabled".into()),
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn run_minecraft(
     app: AppHandle,
@@ -397,27 +427,20 @@ pub(crate) async fn run_minecraft(
     world: Option<bool>,
     disable_e4mc: Option<mods::ModConflict>,
 ) -> crate::Result<Option<mods::ModConflict>> {
-    let social = app.state::<Social>();
-    if world.unwrap_or_default() {
-        return Err("Public hosting is disabled for offline Minecraft accounts".into());
-    }
     let mut prefs = store.lock()?.profile.prefs.clone();
     let mut address = None;
-    let mut invite = None;
-    if let Some(tag) = friend {
-        social.live.lock().map_err(|_| "social lock")?.queued = None;
-        let g = if tag == "local" {
-            let l = social.live.lock().map_err(|_| "social lock")?;
-            let mut g = l.server.clone().filter(|_| l.port != 0).ok_or("Server offline")?;
-            g.address = format!("127.0.0.1:{}", l.port);
-            g
-        } else {
-            let (game, pending) = social.target(&tag).await?;
-            invite = pending;
-            game
-        };
-        crate::profiles::match_game(&store, &mut prefs, &g)?;
-        address = Some(g.address);
+    if local_join(friend.as_deref(), world.unwrap_or_default())? {
+        let social = app.state::<Social>();
+        let live = social.live.lock().map_err(|_| "social lock")?;
+        let game = live
+            .server
+            .as_ref()
+            .filter(|g| live.hosting && live.port != 0 && g.address.is_empty())
+            .ok_or("Server offline")?
+            .clone();
+        address = Some(format!("127.0.0.1:{}", live.port));
+        drop(live);
+        crate::profiles::match_game(&store, &mut prefs, &game)?;
     }
     let play = {
         let mut state = store.lock()?;
@@ -440,25 +463,12 @@ pub(crate) async fn run_minecraft(
     };
     let result: Result<Option<mods::ModConflict>> = async {
         if play {
-            if let Some(conflict) =
-                mods::prepare_offline_play(&store.minecraft, &prefs, disable_e4mc.as_ref())?
-            {
+            if let Some(conflict) = mods::preflight(&store.minecraft, &prefs, disable_e4mc).await? {
                 return Ok(Some(conflict));
             }
         }
-        if let Some((id, sent)) = invite {
-            social.acknowledge(&app, &id, &sent).await;
-        }
 
-        run_session(
-            &app,
-            &store,
-            &prefs,
-            play,
-            None,
-            address.as_deref(),
-        )
-        .await?;
+        run_session(&app, &store, &prefs, play, None, address.as_deref()).await?;
         Ok(None)
     }
     .await;
@@ -494,6 +504,23 @@ pub(crate) async fn run_minecraft(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_native_local_server_can_be_selected() {
+        assert_eq!(local_join(None, false), Ok(false));
+        assert_eq!(local_join(Some("local"), false), Ok(true));
+        for target in [
+            "Fox#0001",
+            "127.0.0.1:25565",
+            "example.invalid",
+            "local ",
+            "",
+        ] {
+            assert!(local_join(Some(target), false).is_err());
+        }
+        assert!(local_join(None, true).is_err());
+        assert!(local_join(Some("local"), true).is_err());
+    }
+
     #[test]
     fn existing_profile_and_launch_options() -> Result<()> {
         let mut prefs: crate::Preferences = serde_json::from_str(

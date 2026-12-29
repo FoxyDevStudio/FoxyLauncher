@@ -16,7 +16,8 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use tauri::{AppHandle, State};
+use std::{sync::Mutex, time::Instant};
+use tauri::{AppHandle, Manager, State};
 use tokio::task::spawn_blocking;
 
 #[derive(serde::Serialize)]
@@ -104,15 +105,122 @@ fn inspect(path: &Path) -> Result<Preview> {
     }
 }
 
-#[tauri::command]
-pub(crate) async fn inspect_drop(path: PathBuf) -> crate::Result<Preview> {
-    spawn_blocking(move || inspect(&path))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+struct Grant {
+    instance: String,
+    action: &'static str,
+    issued: Instant,
+    size: u64,
+    modified: std::time::SystemTime,
 }
 
-fn copy_content(root: &Path, instance: &str, path: &Path, target: &str) -> Result<Option<String>> {
+#[derive(Default)]
+pub(crate) struct Grants(Mutex<BTreeMap<PathBuf, Grant>>);
+
+impl Grants {
+    pub(super) fn issue(&self, path: &Path, instance: &str, action: &'static str) {
+        let Ok(meta) = path.symlink_metadata() else {
+            return;
+        };
+        let Ok(modified) = meta.modified() else {
+            return;
+        };
+        if let Ok(mut grants) = self.0.lock() {
+            grants.retain(|_, g| g.issued.elapsed() < Duration::from_secs(180));
+            if grants.len() < 512 {
+                grants.insert(
+                    path.to_owned(),
+                    Grant {
+                        instance: instance.to_owned(),
+                        action,
+                        issued: Instant::now(),
+                        size: meta.len(),
+                        modified,
+                    },
+                );
+            }
+        }
+    }
+
+    pub(super) fn take(
+        &self,
+        window: &str,
+        path: &Path,
+        instance: &str,
+        action: &str,
+    ) -> crate::Result<()> {
+        if window != "main" {
+            return Err("Wrong window".into());
+        }
+        let grant = self
+            .0
+            .lock()
+            .map_err(|_| "Drop lock")?
+            .remove(path)
+            .ok_or("Select the file again")?;
+        if grant.instance != instance
+            || grant.issued.elapsed() >= Duration::from_secs(180)
+            || !(grant.action == action
+                || (grant.action == "zip" && matches!(action, "shader" | "resourcepack")))
+            || !path
+                .symlink_metadata()
+                .is_ok_and(|m| m.len() == grant.size && m.modified().ok() == Some(grant.modified))
+        {
+            return Err("Selection expired or changed".into());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn dropped(app: &AppHandle, window: &str, paths: &[PathBuf]) {
+    if window != "main" {
+        return;
+    }
+    let Some(store) = app.try_state::<Store>() else {
+        return;
+    };
+    let Ok(state) = store.lock() else { return };
+    let instance = state.profile.prefs.instance.clone();
+    drop(state);
+    let grants = app.state::<Grants>();
+    for path in paths.iter().take(128) {
+        grants.issue(path, &instance, "inspect");
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn inspect_drop(
+    window: tauri::Window,
+    store: State<'_, Store>,
+    grants: State<'_, Grants>,
+    path: PathBuf,
+) -> crate::Result<Preview> {
+    let instance = store.lock()?.profile.prefs.instance.clone();
+    grants.take(window.label(), &path, &instance, "inspect")?;
+    let file = path.clone();
+    let preview = spawn_blocking(move || inspect(&file))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    let action = match &preview {
+        Preview::Pack { .. } => "pack",
+        Preview::External => "external",
+        Preview::Schematic => "schematic",
+        Preview::Mod => "mod",
+        Preview::Zip { target: "unknown" } => "zip",
+        Preview::Zip { target } => target,
+        _ => return Ok(preview),
+    };
+    grants.issue(&path, &instance, action);
+    Ok(preview)
+}
+
+fn copy_content(
+    root: &Path,
+    instance: &str,
+    path: &Path,
+    target: &str,
+    identify: bool,
+) -> Result<Option<String>> {
     let (name, ext) = source(path)?;
     let folder = match (ext.as_str(), target) {
         ("jar", "mod") => "mods",
@@ -130,13 +238,17 @@ fn copy_content(root: &Path, instance: &str, path: &Path, target: &str) -> Resul
         "File already exists"
     );
     let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
-    io::copy(&mut fs::File::open(path)?, &mut temp)?;
+    super::library::copy_local(path, &mut temp, 2_u64 << 30)?;
     let hash = if target == "mod" {
         let jar = zip::ZipArchive::new(fs::File::open(temp.path())?)?;
         ensure!(!jar.is_empty(), "Empty JAR");
-        let mut hash = Sha1::new();
-        io::copy(&mut fs::File::open(temp.path())?, &mut hash)?;
-        Some(format!("{:x}", hash.finalize()))
+        if identify {
+            let mut hash = Sha1::new();
+            io::copy(&mut fs::File::open(temp.path())?, &mut hash)?;
+            Some(format!("{:x}", hash.finalize()))
+        } else {
+            None
+        }
     } else {
         ensure!(
             matches!(archive::check_zip(temp.path())?, archive::ZipKind::Content(kind) if kind == "unknown" || kind == target),
@@ -163,13 +275,17 @@ async fn metadata(hash: String) -> Option<String> {
 
 #[tauri::command]
 pub(crate) async fn install_drop(
-    app: AppHandle,
+    window: tauri::Window,
     store: State<'_, Store>,
     path: PathBuf,
     instance: String,
     target: String,
     pack_name: Option<String>,
+    identify: Option<bool>,
 ) -> crate::Result<Option<String>> {
+    window
+        .state::<Grants>()
+        .take(window.label(), &path, &instance, &target)?;
     {
         let mut state = store.lock()?;
         if state.busy
@@ -186,11 +302,14 @@ pub(crate) async fn install_drop(
                 matches!(source(&path)?.1.as_str(), "mrpack" | "foxpack") && pack_name.is_some(),
                 "Invalid pack"
             );
-            packs::import_confirmed(&app, &store, path, pack_name).await?;
+            packs::import_confirmed(window.app_handle(), &store, path, pack_name).await?;
             return Ok(None);
         }
         let root = store.minecraft.clone();
-        let hash = spawn_blocking(move || copy_content(&root, &instance, &path, &target)).await??;
+        let hash = spawn_blocking(move || {
+            copy_content(&root, &instance, &path, &target, identify == Some(true))
+        })
+        .await??;
         Ok(hash)
     }
     .await;
@@ -205,6 +324,45 @@ pub(crate) async fn install_drop(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn local_jar_install_never_returns_a_lookup_hash() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let jar = d.path().join("synthetic.jar");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&jar)?);
+        zip.start_file("fixture.txt", zip::write::SimpleFileOptions::default())?;
+        zip.finish()?;
+        for consent in [false, true] {
+            let id = uuid::Uuid::new_v4().to_string();
+            fs::create_dir_all(d.path().join("instances").join(&id))?;
+            let hash = copy_content(d.path(), &id, &jar, "mod", consent)?;
+            assert_eq!(hash.is_some(), consent);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn drop_is_scoped_expires_and_cannot_be_replayed() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let p = file.path();
+        let g = Grants::default();
+        assert!(g.take("main", p, "a", "mod").is_err());
+        g.issue(p, "a", "mod");
+        assert!(g.take("other", p, "a", "mod").is_err());
+        assert!(g.take("main", p, "b", "mod").is_err());
+        g.issue(p, "a", "mod");
+        assert!(g.take("main", p, "a", "pack").is_err());
+        g.issue(p, "a", "mod");
+        g.0.lock().unwrap().get_mut(p).unwrap().issued -= Duration::from_secs(181);
+        assert!(g.take("main", p, "a", "mod").is_err());
+        g.issue(p, "a", "mod");
+        assert!(g.take("main", p, "a", "mod").is_ok());
+        assert!(g.take("main", p, "a", "mod").is_err());
+        g.issue(p, "a", "mod");
+        fs::write(p, b"changed")?;
+        assert!(g.take("main", p, "a", "mod").is_err());
+        Ok(())
+    }
 
     #[test]
     fn routing_and_archive_safety() -> Result<()> {

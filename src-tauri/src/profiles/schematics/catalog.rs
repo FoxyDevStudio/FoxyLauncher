@@ -4,15 +4,15 @@ use super::{change, check, filename, materials};
 use crate::{game::mods::litematica::needs_litematica, Store};
 use anyhow::{ensure, Context, Result};
 use reqwest::Client;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 use std::{
     collections::{HashSet, VecDeque},
     fs,
     io::{Cursor, Read, Write},
     path::Path,
-    sync::Mutex,
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use tauri::State;
 use zip::ZipArchive;
@@ -27,7 +27,6 @@ pub(crate) struct Build {
     url: String,
     filename: String,
     files: Vec<String>,
-    #[serde(skip)]
     hash: String,
 }
 
@@ -40,11 +39,92 @@ pub(crate) struct Page {
 #[derive(Serialize)]
 pub(crate) struct Installation {
     needs_litematica: bool,
+    renamed: Vec<String>,
 }
 
-// IPC may only install a recently verified result, with its original name and digest.
+#[derive(Serialize, Deserialize)]
+pub(super) struct InstalledFile {
+    member: String,
+    pub name: String,
+    pub sha256: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Receipt {
+    pub url: String,
+    pub hash: String,
+    pub files: Vec<InstalledFile>,
+}
+
+const INDEX: &str = ".foxy-catalog.json";
+
+pub(super) fn receipts(dir: &Path) -> Result<Vec<Receipt>> {
+    Ok(
+        crate::recovery::load(&dir.join(INDEX), |bytes| Ok(serde_json::from_slice(bytes)?))?
+            .unwrap_or_default(),
+    )
+}
+
+struct CachedDownload {
+    created: Instant,
+    url: String,
+    hash: String,
+    bytes: Arc<tokio::sync::OnceCell<Arc<Vec<u8>>>>,
+}
+
+// Only server-provided URLs and digests from a recent search may reach the downloader.
 #[derive(Default)]
-pub(crate) struct Catalog(Mutex<VecDeque<Build>>);
+pub(crate) struct Catalog {
+    recent: Mutex<VecDeque<Build>>,
+    downloads: Mutex<VecDeque<CachedDownload>>,
+    search: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+impl Catalog {
+    fn find(&self, url: &str, hash: &str) -> crate::Result<Build> {
+        self.recent
+            .lock()
+            .map_err(|e| e.to_string())?
+            .iter()
+            .rev()
+            .find(|b| b.url == url && b.hash == hash)
+            .cloned()
+            .ok_or_else(|| "catalog_expired".into())
+    }
+
+    async fn data(&self, build: &Build) -> Result<Arc<Vec<u8>>> {
+        let cell = {
+            let mut downloads = self
+                .downloads
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Catalog lock"))?;
+            downloads.retain(|d| d.created.elapsed() < Duration::from_secs(300));
+            if let Some(d) = downloads
+                .iter()
+                .find(|d| d.url == build.url && d.hash == build.hash)
+            {
+                d.bytes.clone()
+            } else {
+                // At most two verified payloads (64 MiB total), shared between preview and install.
+                if downloads.len() >= 2 {
+                    downloads.pop_front();
+                }
+                let bytes = Arc::new(tokio::sync::OnceCell::new());
+                downloads.push_back(CachedDownload {
+                    created: Instant::now(),
+                    url: build.url.clone(),
+                    hash: build.hash.clone(),
+                    bytes: bytes.clone(),
+                });
+                bytes
+            }
+        };
+        let data = cell
+            .get_or_try_init(|| async { download(&client()?, build).await.map(Arc::new) })
+            .await?;
+        Ok(data.clone())
+    }
+}
 
 fn client() -> Result<Client> {
     Ok(Client::builder()
@@ -135,20 +215,44 @@ fn unpack(data: &[u8], mut emit: impl FnMut(&str, &[u8]) -> Result<()>) -> Resul
 }
 
 pub(crate) fn save(dir: &Path, source: &str, data: &[u8]) -> Result<()> {
+    save_files(dir, source, data, false).map(|_| ())
+}
+
+fn save_files(dir: &Path, source: &str, data: &[u8], rename: bool) -> Result<Vec<InstalledFile>> {
     let mut staged = Vec::new();
+    let mut written = Vec::new();
+    let mut reserved = HashSet::new();
     let mut stage = |name: &str, bytes: &[u8]| -> Result<()> {
-        let dest = crate::archive::destination(dir, filename(name)?)?;
-        check(&dest)?;
-        if dest.try_exists()? {
-            ensure!(
-                dest.metadata()?.len() == bytes.len() as u64 && fs::read(&dest)? == bytes,
-                "schematic_exists"
-            );
-            return Ok(());
+        let (stem, ext) = filename(name)?
+            .rsplit_once('.')
+            .context("Missing extension")?;
+        let mut output = name.to_owned();
+        for suffix in 2..=10_000 {
+            let dest = crate::archive::destination(dir, filename(&output)?)?;
+            check(&dest)?;
+            if !reserved.contains(&output.to_lowercase()) {
+                if !dest.try_exists()? {
+                    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+                    temp.write_all(bytes)?;
+                    staged.push((temp, dest));
+                    break;
+                }
+                if dest.is_file()
+                    && dest.metadata()?.len() == bytes.len() as u64
+                    && fs::read(&dest)? == bytes
+                {
+                    break;
+                }
+            }
+            ensure!(rename && suffix < 10_000, "schematic_exists");
+            output = format!("{stem}-{suffix}.{ext}");
         }
-        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-        temp.write_all(bytes)?;
-        staged.push((temp, dest));
+        reserved.insert(output.to_lowercase());
+        written.push(InstalledFile {
+            member: name.into(),
+            name: output,
+            sha256: format!("{:x}", Sha256::digest(bytes)),
+        });
         Ok(())
     };
     if source.to_ascii_lowercase().ends_with(".zip") {
@@ -158,9 +262,28 @@ pub(crate) fn save(dir: &Path, source: &str, data: &[u8]) -> Result<()> {
         stage(source, data)?;
     }
     for (file, dest) in staged {
-        file.persist_noclobber(dest)?;
+        file.persist_noclobber(&dest)?;
+        super::invalidate(&dest);
     }
-    Ok(())
+    Ok(written)
+}
+
+fn record_install(dir: &Path, build: &Build, data: &[u8], rename: bool) -> Result<Vec<String>> {
+    let mut index = receipts(dir)?;
+    let files = save_files(dir, &build.filename, data, rename)?;
+    let renamed = files
+        .iter()
+        .filter(|f| f.name != f.member)
+        .map(|f| f.name.clone())
+        .collect();
+    index.retain(|r| r.url != build.url || r.hash != build.hash);
+    index.push(Receipt {
+        url: build.url.clone(),
+        hash: build.hash.clone(),
+        files,
+    });
+    crate::recovery::save(&dir.join(INDEX), &serde_json::to_vec(&index)?)?;
+    Ok(renamed)
 }
 
 #[tauri::command]
@@ -170,10 +293,14 @@ pub(crate) async fn search_schematics_catalog(
     category: String,
     page: u32,
 ) -> crate::Result<Page> {
-    let result = sources::search(&query, &category, page)
-        .await
-        .map_err(|e| format!("{e:#}"))?;
-    let mut recent = catalog.0.lock().map_err(|e| e.to_string())?;
+    let (tx, cancelled) = tokio::sync::oneshot::channel();
+    *catalog.search.lock().map_err(|e| e.to_string())? = Some(tx);
+    let result = tokio::select! {
+        biased;
+        _ = cancelled => return Err("search_cancelled".into()),
+        result = sources::search(&query, &category, page) => result.map_err(|e| format!("{e:#}"))?,
+    };
+    let mut recent = catalog.recent.lock().map_err(|e| e.to_string())?;
     for hit in &result.hits {
         recent.push_back(hit.clone());
     }
@@ -184,24 +311,51 @@ pub(crate) async fn search_schematics_catalog(
 }
 
 #[tauri::command]
+pub(crate) fn cancel_schematic_search(catalog: State<'_, Catalog>) -> crate::Result<()> {
+    catalog.search.lock().map_err(|e| e.to_string())?.take();
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn catalog_members(
+    catalog: State<'_, Catalog>,
+    url: String,
+    hash: String,
+) -> crate::Result<Vec<String>> {
+    let build = catalog.find(&url, &hash)?;
+    if !build.files.is_empty() {
+        return Ok(build.files);
+    }
+    let data = catalog.data(&build).await.map_err(|_| "preview_download")?;
+    let files = tokio::task::spawn_blocking(move || unpack(&data, |_, _| Ok(())))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    if let Some(item) = catalog
+        .recent
+        .lock()
+        .map_err(|e| e.to_string())?
+        .iter_mut()
+        .rev()
+        .find(|b| b.url == url && b.hash == hash)
+    {
+        item.files.clone_from(&files);
+    }
+    Ok(files)
+}
+
+#[tauri::command]
 pub(crate) async fn preview_catalog_schematic(
     catalog: State<'_, Catalog>,
     url: String,
+    hash: String,
     member: String,
 ) -> crate::Result<materials::Materials> {
-    let build = catalog
-        .0
-        .lock()
-        .map_err(|e| e.to_string())?
-        .iter()
-        .rev()
-        .find(|b| b.url == url && b.files.contains(&member))
-        .cloned()
-        .ok_or("catalog_expired")?;
-    let http = client().map_err(|e| e.to_string())?;
-    let data = download(&http, &build)
-        .await
-        .map_err(|_| "preview_download")?;
+    let build = catalog.find(&url, &hash)?;
+    if !build.files.contains(&member) {
+        return Err("catalog_expired".into());
+    }
+    let data = catalog.data(&build).await.map_err(|_| "preview_download")?;
     tokio::task::spawn_blocking(move || preview(&build.filename, &member, &data))
         .await
         .map_err(|e| e.to_string())?
@@ -228,31 +382,23 @@ pub(crate) async fn install_catalog_schematic(
     store: State<'_, Store>,
     catalog: State<'_, Catalog>,
     url: String,
-    filename: String,
-    title: String,
+    hash: String,
+    rename: bool,
     instance_id: String,
 ) -> crate::Result<Installation> {
     let prefs = store.lock()?.profile.prefs.clone();
     if prefs.instance.is_empty() || prefs.instance != instance_id {
         return Err("Profile changed".into());
     }
-    let build = catalog
-        .0
-        .lock()
-        .map_err(|e| e.to_string())?
-        .iter()
-        .rev()
-        .find(|b| b.url == url && b.filename == filename && b.title == title)
-        .cloned()
-        .ok_or("catalog_expired")?;
-    let http = client().map_err(|e| e.to_string())?;
-    let data = download(&http, &build)
-        .await
-        .map_err(|e| format!("{e:#}"))?;
+    let build = catalog.find(&url, &hash)?;
+    let data = catalog.data(&build).await.map_err(|e| format!("{e:#}"))?;
     change(&store, instance_id, move |root, dir| {
         let needs_litematica = needs_litematica(root, &prefs)?;
-        save(dir, &build.filename, &data)?;
-        Ok(Installation { needs_litematica })
+        let renamed = record_install(dir, &build, &data, rename)?;
+        Ok(Installation {
+            needs_litematica,
+            renamed,
+        })
     })
     .await
 }
@@ -269,6 +415,72 @@ mod tests {
             zip.write_all(&[10, 0, 0, 0])?;
         }
         Ok(zip.finish()?.into_inner())
+    }
+
+    fn example(name: &str, bytes: &[u8]) -> Build {
+        Build {
+            url: format!("https://example.invalid/{name}"),
+            filename: name.into(),
+            title: "Test".into(),
+            author: String::new(),
+            preview: String::new(),
+            files: Vec::new(),
+            hash: format!("{:x}", Sha256::digest(bytes)),
+        }
+    }
+
+    #[test]
+    fn catalog_tracks_members_and_preserves_local_changes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        let data = archive(&["house.schem", "tree.nbt"])?;
+        let build = example("town.zip", &data);
+        let original = dir.join("house.schem");
+        fs::write(&original, b"local")?;
+        assert!(record_install(dir, &build, &data, false).is_err());
+        assert!(super::super::scan(dir)?.installed.is_empty());
+        assert_eq!(record_install(dir, &build, &data, true)?, ["house-2.schem"]);
+        assert_eq!(fs::read(&original)?, b"local");
+        record_install(dir, &build, &data, true)?;
+        let listed = super::super::scan(dir)?;
+        assert_eq!(listed.items.len(), 3);
+        assert_eq!(listed.installed, [(build.url.clone(), build.hash.clone())]);
+        let receipt = receipts(dir)?.remove(0);
+        assert_eq!(receipt.files[0].member, "house.schem");
+        let saved = dir.join("house-2.schem");
+        let timestamp = saved.metadata()?.modified()?;
+        let mut changed = fs::read(&saved)?;
+        changed[0] ^= 1;
+        fs::write(&saved, changed)?;
+        fs::File::options()
+            .write(true)
+            .open(&saved)?
+            .set_modified(timestamp)?;
+        assert!(super::super::scan(dir)?.installed.is_empty());
+        assert_eq!(record_install(dir, &build, &data, true)?, ["house-3.schem"]);
+        fs::remove_file(dir.join("tree.nbt"))?;
+        assert!(super::super::scan(dir)?.installed.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_catalog_version_is_rejected_and_payload_is_shared() -> Result<()> {
+        let catalog = Catalog::default();
+        let data = Arc::new(archive(&["a.schem"])?);
+        let build = example("p.zip", &data);
+        catalog.recent.lock().unwrap().push_back(build.clone());
+        assert!(catalog.find(&build.url, "stale-version").is_err());
+        assert!(catalog.find("unlisted", &build.hash).is_err());
+        let bytes = Arc::new(tokio::sync::OnceCell::new());
+        bytes.set(data.clone())?;
+        catalog.downloads.lock().unwrap().push_back(CachedDownload {
+            created: Instant::now(),
+            url: build.url.clone(),
+            hash: build.hash.clone(),
+            bytes,
+        });
+        assert!(Arc::ptr_eq(&catalog.data(&build).await?, &data));
+        Ok(())
     }
 
     #[test]
@@ -324,7 +536,7 @@ mod tests {
         assert_eq!(fs::read(dir.path().join("tree.nbt"))?, b"keep me");
         let dir = tempfile::tempdir()?;
         save(dir.path(), "builds.zip", &data)?;
-        assert_eq!(super::super::scan(dir.path())?.len(), 5);
+        assert_eq!(super::super::scan(dir.path())?.items.len(), 5);
         Ok(())
     }
 
@@ -337,7 +549,7 @@ mod tests {
         let data = download(&client()?, build).await?;
         let dir = tempfile::tempdir()?;
         save(dir.path(), &build.filename, &data)?;
-        let rows = super::super::scan(dir.path())?;
+        let rows = super::super::scan(dir.path())?.items;
         assert!(rows[0].metadata.is_some());
         println!(
             "Installed {} by {} ({} bytes)",

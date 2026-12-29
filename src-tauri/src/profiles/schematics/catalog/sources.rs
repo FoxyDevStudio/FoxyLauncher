@@ -1,11 +1,10 @@
-use super::{client, download, filename, unpack, Build, Page, MAX_FILE};
+use super::{client, filename, Build, Page, MAX_FILE};
 use crate::game::mods::api_url;
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use reqwest::{Client, Url};
 use serde_json::Value;
 use std::{collections::HashSet, time::Duration};
-use tokio::task::JoinSet;
 
 const LIMIT: u32 = 12;
 const INDEX: &str = "https://api.schematicindex.com/index";
@@ -213,47 +212,6 @@ async fn modrinth(http: &Client, query: &str, category: &str, offset: u32) -> Re
     Ok(builds)
 }
 
-async fn reachable(http: &Client, url: &str, image: bool) -> Result<()> {
-    let reply = http
-        .head(url)
-        .timeout(Duration::from_secs(6))
-        .send()
-        .await?;
-    ensure!(
-        reply.status().is_success()
-            && reply
-                .headers()
-                .get("content-length")
-                .is_none_or(|len| len != "0"),
-        "Broken link"
-    );
-    let kind = reply
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    ensure!(
-        if image {
-            kind.starts_with("image/")
-        } else {
-            kind.starts_with("application/") && !kind.contains("json")
-        },
-        "Unexpected file type"
-    );
-    Ok(())
-}
-
-async fn verify(http: Client, mut build: Build) -> Result<Build> {
-    reachable(&http, &build.preview, true).await?;
-    if build.files.is_empty() {
-        let bytes = download(&http, &build).await?;
-        build.files = tokio::task::spawn_blocking(move || unpack(&bytes, |_, _| Ok(()))).await??;
-    } else {
-        reachable(&http, &build.url, false).await?;
-    }
-    Ok(build)
-}
-
 pub(super) async fn search(query: &str, category: &str, page: u32) -> Result<Page> {
     ensure!(
         query.chars().count() <= 100 && page <= 800,
@@ -287,31 +245,13 @@ pub(super) async fn search(query: &str, category: &str, page: u32) -> Result<Pag
         },
     };
     let mut seen = HashSet::new();
-    let mut pending = JoinSet::new();
-    let mut verified = Vec::new();
-    for (i, build) in page
+    page.hits = page
         .hits
-        .drain(..)
+        .into_iter()
         .chain(extra)
         .filter(|b| seen.insert(b.url.clone()))
         .take(24)
-        .enumerate()
-    {
-        let http = http.clone();
-        pending.spawn(async move { (i, verify(http, build).await) });
-        if pending.len() == 6 {
-            if let Some(Ok((i, Ok(b)))) = pending.join_next().await {
-                verified.push((i, b));
-            }
-        }
-    }
-    while let Some(item) = pending.join_next().await {
-        if let Ok((i, Ok(b))) = item {
-            verified.push((i, b));
-        }
-    }
-    verified.sort_by_key(|(i, _)| *i);
-    page.hits = verified.into_iter().map(|(_, b)| b).collect();
+        .collect();
     Ok(page)
 }
 

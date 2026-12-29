@@ -408,6 +408,8 @@ export class Grove {
   private target = 0;
   private raf = 0;
   private last = 0;
+  private nextFrame = 0;
+  private reduced = matchMedia("(prefers-reduced-motion: reduce)");
   private ready = false;
   private game = false;
   private minimized = false;
@@ -806,6 +808,7 @@ export class Grove {
       cancelAnimationFrame(this.raf);
       this.raf = 0;
       this.last = 0;
+      this.nextFrame = 0;
       return;
     }
     if (!this.raf) this.raf = requestAnimationFrame(this.frame);
@@ -881,9 +884,17 @@ export class Grove {
   }
 
   private frame = (now: number) => {
-    if (this.game && this.last && now - this.last < 1000 / 12 - 1) {
-      this.raf = requestAnimationFrame(this.frame);
-      return;
+    // Normally render every display tick. Only throttle the two low-motion modes.
+    if (this.game || (this.reduced.matches && !this.drawing)) {
+      const period = 1000 / 12;
+      if (now + 0.5 < this.nextFrame) {
+        this.raf = requestAnimationFrame(this.frame);
+        return;
+      }
+      if (!this.nextFrame || now - this.nextFrame >= period) this.nextFrame = now;
+      this.nextFrame += period;
+    } else {
+      this.nextFrame = 0;
     }
     const dt = this.last ? Math.min(0.1, (now - this.last) / 1000) : 0;
     this.last = now;
