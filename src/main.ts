@@ -1633,6 +1633,8 @@ function renderUpdate() {
 
 async function checkUpdate(manual = false) {
   if (!api.desktop || checkingUpdate || updating) return;
+  // Keep the offer stable while the user confirms it. Rust revalidates it before installation.
+  if (document.querySelector("dialog[open] #update-install")) return;
   const localOnly = !manual && Date.now() < nextRemoteCheck;
   checkingUpdate = true;
   if (!localOnly) {
@@ -1681,7 +1683,6 @@ function promptUpdate() {
   const install = q<HTMLButtonElement>("#update-install");
   install.onclick = async () => {
     if (activeJob() || skinBusy || dropping) return dropNotice(tr("updateBusy"));
-    if (item !== offer || checkingUpdate) { modal.close(); return dropNotice(tr("updateChanged")); }
     updating = true;
     later.hidden = true;
     // Once confirmed, keep the restart notice visible until exit or failure.
