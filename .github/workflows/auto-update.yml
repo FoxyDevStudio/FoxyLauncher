@@ -1,0 +1,56 @@
+name: Windows auto-update
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_tag:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  releases:
+    if: github.repository == 'FoxyDevStudio/FoxyLauncher' && !github.event.release.prerelease
+    runs-on: windows-2022
+    timeout-minutes: 5
+    outputs:
+      previous: ${{ steps.select.outputs.previous }}
+      previous_sha256: ${{ steps.select.outputs.previous_sha256 }}
+      target: ${{ steps.select.outputs.target }}
+      target_sha256: ${{ steps.select.outputs.target_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: select
+        name: Resolve the previous stable version and verify the public update manifest
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+        run: ./.github/select-update.ps1
+
+  verify:
+    needs: releases
+    runs-on: windows-2022
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [mouse, invoke]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install on clean Windows and accept the signed update once
+        shell: pwsh
+        env:
+          PREVIOUS: ${{ needs.releases.outputs.previous }}
+          PREVIOUS_SHA256: ${{ needs.releases.outputs.previous_sha256 }}
+          TARGET: ${{ needs.releases.outputs.target }}
+          TARGET_SHA256: ${{ needs.releases.outputs.target_sha256 }}
+        run: ./.github/verify-auto-update.ps1 -Mode ${{ matrix.mode }}

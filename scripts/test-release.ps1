@@ -6,7 +6,13 @@ if (($wf -split 'secrets.TAURI_SIGNING_PRIVATE_KEY').Length -ne 2 -or $sign -not
 if ($wf -notmatch 'attest-build-provenance@' -or $wf -notmatch 'Draft mismatch' -or $wf -notmatch 'Incomplete or unexpected') { throw 'Incomplete release validation' }
 if ($wf -match 'signpath|Get-AuthenticodeSignature' -or $wf -notmatch 'verify_release_package') { throw 'Unexpected Windows signing policy' }
 if ($sign -notmatch 'needs\.bundle\.outputs\.digest' -or $sign -notmatch 'Get-FileHash.*-Algorithm SHA256' -or $wf -notmatch 'SHA256SUMS\.txt') { throw 'Missing installer integrity check' }
-foreach ($line in $wf.Split([char]10)) {
+$auto = Get-Content (Join-Path $PSScriptRoot '../.github/workflows/auto-update.yml') -Raw
+if ($wf -notmatch 'needs: publish' -or $wf -notmatch 'uses: \./\.github/workflows/auto-update\.yml' -or
+    $auto -notmatch 'types: \[published\]' -or $auto -notmatch 'workflow_call:' -or
+    $auto -match 'secrets\.|: write') { throw 'Unexpected post-release test configuration' }
+foreach ($line in ($wf + [char]10 + $auto).Split([char]10)) {
+  # This local workflow runs from the same commit as its caller.
+  if ($line.Trim() -ceq 'uses: ./.github/workflows/auto-update.yml') { continue }
   if ($line -match 'uses:' -and $line.Trim() -notmatch '@[0-9a-f]{40}$') { throw 'Action is not pinned' }
 }
 $tokens=$null

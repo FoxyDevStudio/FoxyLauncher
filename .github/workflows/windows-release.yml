@@ -203,3 +203,12 @@ jobs:
             if ((Get-FileHash "verified/$(Split-Path -Leaf $file)").Hash -ne (Get-FileHash $file).Hash) { throw 'Draft mismatch' }
           }
           gh release edit $tag --repo $repo --draft=false
+
+  # Publishing with GITHUB_TOKEN does not trigger release.published.
+  test_update:
+    needs: publish
+    permissions:
+      contents: read
+    uses: ./.github/workflows/auto-update.yml
+    with:
+      release_tag: ${{ github.ref_name }}
