@@ -19,6 +19,7 @@ pub(crate) struct Report {
 #[derive(Default)]
 pub(crate) struct Plan {
     pub report: Report,
+    loader: String,
     hashes: BTreeMap<String, String>,
     // Preserve project IDs for renamed files, including disabled duplicates.
     projects: Registry,
@@ -98,6 +99,21 @@ pub(crate) async fn lookup(
     Ok(result)
 }
 
+// A version can contain multiple artifacts. Match by the scanned SHA-1,
+// not by the local filename, which the user may have changed.
+fn needs_replacement(v: &Value, digest: &str, loader: &str) -> bool {
+    v["files"].as_array().is_some_and(|files| {
+        files.iter().any(|f| {
+            f["hashes"]["sha1"]
+                .as_str()
+                .is_some_and(|sha| sha.eq_ignore_ascii_case(digest))
+                && f["filename"].as_str().is_some_and(|name| {
+                    auxiliary_jar(name) || other_loader_variant(v, name, loader)
+                })
+        })
+    })
+}
+
 impl Plan {
     pub fn changes_files(&self) -> bool {
         !self.downloads.is_empty()
@@ -123,11 +139,14 @@ impl Plan {
             self.projects.insert(name.clone(), project.clone());
             if let Some(prev) = roots.get_mut(&project) {
                 let other = &versions[&self.hashes[prev]];
-                if published
-                    > time::OffsetDateTime::parse(
-                        field(other, "date_published")?,
-                        &time::format_description::well_known::Rfc3339,
-                    )?
+                let other_date = time::OffsetDateTime::parse(
+                    field(other, "date_published")?,
+                    &time::format_description::well_known::Rfc3339,
+                )?;
+                if published > other_date
+                    || (published == other_date
+                        && needs_replacement(other, &self.hashes[prev], &self.loader)
+                        && !needs_replacement(v, digest, &self.loader))
                 {
                     self.report
                         .duplicates
@@ -142,10 +161,37 @@ impl Plan {
         Ok(roots)
     }
 
+    fn finish(
+        mut self,
+        versions: &BTreeMap<String, Value>,
+        roots: &Registry,
+        selected: BTreeMap<String, Value>,
+    ) -> Result<Self> {
+        for (id, name) in roots {
+            if !selected.contains_key(id) {
+                self.report.incompatible.push(name.clone());
+            }
+        }
+        for (id, v) in selected {
+            let old = roots.get(&id);
+            if let Some(name) = old {
+                let digest = &self.hashes[name];
+                let installed = &versions[digest];
+                if field(installed, "id")? == field(&v, "id")?
+                    && !needs_replacement(installed, digest, &self.loader)
+                {
+                    self.report.ready.push(name.clone());
+                    continue;
+                }
+            }
+            self.install(&v, old)?;
+        }
+        Ok(self)
+    }
+
     fn install(&mut self, v: &Value, old: Option<&String>) -> Result<()> {
-        let file = primary(v)?;
+        let file = mod_file(v, &self.loader)?;
         let name = jar(field(file, "filename")?)?;
-        ensure!(!name.ends_with(".disabled"), "Expected JAR");
         let project = field(v, "project_id")?;
         ensure!(
             !self.downloads.contains_key(name),
@@ -596,8 +642,7 @@ fn newest(choices: &[Value], current: &str) -> Vec<Value> {
     versions.into_iter().take(5).cloned().collect()
 }
 
-async fn inspect_candidate(http: &Client, version: &Value, cache: &Path) -> Result<FabricInfo> {
-    let file = primary(version)?;
+async fn inspect_candidate(http: &Client, file: &Value, cache: &Path) -> Result<FabricInfo> {
     let path = cache.join(hash(file)?);
     let mut response = http
         .get(field(file, "url")?)
@@ -652,7 +697,14 @@ async fn modrinth_candidate(
                 format!("Checking {}/{}: {}...", i + 1, versions.len(), conflict.id),
             );
         }
-        match inspect_candidate(http, version, cache).await {
+        let file = match mod_file(version, &p.loader) {
+            Ok(file) => file,
+            Err(e) => {
+                failure = Some(e);
+                continue;
+            }
+        };
+        match inspect_candidate(http, file, cache).await {
             Ok(info) if conflict.accepts(&info) => {
                 return Ok(Some(Candidate {
                     version: version.clone(),
@@ -662,7 +714,9 @@ async fn modrinth_candidate(
             Ok(_) => {}
             Err(e) => failure = Some(e),
         }
-        let _ = tokio::fs::remove_file(cache.join(hash(primary(version)?)?)).await;
+        if let Ok(digest) = hash(file) {
+            let _ = tokio::fs::remove_file(cache.join(digest)).await;
+        }
     }
     // Never interpret a timeout or an unreadable manifest as proof of incompatibility.
     match failure {
@@ -842,6 +896,7 @@ pub(crate) async fn analyze(
     let scan_dir = dir.clone();
     let progress = app.cloned();
     let mut plan = Plan {
+        loader: p.loader.clone(),
         hashes: spawn_blocking(move || scan_with_progress(&scan_dir, progress.as_ref())).await??,
         ..Plan::default()
     };
@@ -873,9 +928,10 @@ pub(crate) async fn analyze(
             let installed: Registry = roots
                 .iter()
                 .filter(|(id, name)| {
-                    selected
-                        .get(*id)
-                        .is_some_and(|v| v["id"] == versions[&plan.hashes[*name]]["id"])
+                    let digest = &plan.hashes[*name];
+                    let old = &versions[digest];
+                    !needs_replacement(old, digest, &p.loader)
+                        && selected.get(*id).is_some_and(|v| v["id"] == old["id"])
                 })
                 .map(|(id, name)| (id.clone(), name.clone()))
                 .collect();
@@ -917,28 +973,85 @@ pub(crate) async fn analyze(
                 .push("distant_horizons_without_iris".into());
         }
     }
-    for (id, name) in &roots {
-        if selected.contains_key(id) {
-            plan.report.ready.push(name.clone());
-        } else {
-            plan.report.incompatible.push(name.clone());
-        }
-    }
-    for (id, v) in selected {
-        let old = roots.get(&id);
-        if let Some(name) = old {
-            if field(&versions[&plan.hashes[name]], "id")? == field(&v, "id")? {
-                continue;
-            }
-        }
-        plan.install(&v, old)?;
-    }
-    Ok(plan)
+    plan.finish(&versions, &roots, selected)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_version_different_loader_is_repaired_by_published_hash() -> Result<()> {
+        let release = json!({
+            "id":"same", "project_id":"P", "date_published":"2026-01-01T00:00:00Z",
+            "files":[
+                {"filename":"m-neoforge.jar","primary":true,"hashes":{"sha1":"original"}},
+                {"filename":"m-forge.jar","url":"https://example.invalid/m-forge.jar","hashes":{"sha1":"a".repeat(40)}}
+            ]
+        });
+        let versions = BTreeMap::from([("original".into(), release.clone())]);
+        let mut plan = Plan {
+            loader: "forge".into(),
+            hashes: BTreeMap::from([("renamed.jar".into(), "original".into())]),
+            ..Plan::default()
+        };
+        let roots = plan.group(&versions, false)?;
+        let plan = plan.finish(&versions, &roots, BTreeMap::from([("P".into(), release)]))?;
+        assert_eq!(plan.report.updated, ["renamed.jar → m-forge.jar"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repair_sources_by_hash_without_replacing_other_binaries() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let source = format!("{:x}", Sha1::digest(b"source"));
+        let binary = format!("{:x}", Sha1::digest(b"binary"));
+        let alt = format!("{:x}", Sha1::digest(b"alternate"));
+        let release = json!({
+            "id":"same", "project_id":"mod", "date_published":"2026-01-01T00:00:00Z",
+            "files":[
+                {"filename":"mod-sources.jar","primary":true,"hashes":{"sha1":source}},
+                {"filename":"mod.jar","url":"https://example.invalid/mod.jar","hashes":{"sha1":binary}},
+                {"filename":"alt.jar","hashes":{"sha1":alt}}
+            ]
+        });
+        let versions = BTreeMap::from([
+            (source, release.clone()),
+            (binary.clone(), release.clone()),
+            (alt, release.clone()),
+        ]);
+        let analyze_local = || -> Result<Plan> {
+            let mut plan = Plan {
+                hashes: scan(dir)?,
+                ..Plan::default()
+            };
+            let roots = plan.group(&versions, false)?;
+            plan.finish(
+                &versions,
+                &roots,
+                BTreeMap::from([("mod".into(), release.clone())]),
+            )
+        };
+        fs::write(dir.join("a-renamed.jar"), b"source")?;
+        let mut plan = analyze_local()?;
+        assert_eq!(plan.report.updated, ["a-renamed.jar → mod.jar"]);
+        assert_eq!(plan.downloads["mod.jar"].sha1, binary);
+        let cache = tempfile::tempdir()?;
+        fs::write(cache.path().join(binary), b"binary")?;
+        plan.inspected = Some(cache);
+        plan.stage(dir, scan(dir)?).await?;
+        assert_eq!(fs::read(dir.join("mod.jar"))?, b"binary");
+        assert!(!dir.join("a-renamed.jar").exists());
+        assert!(!analyze_local()?.changes_files());
+        fs::write(dir.join("mod.jar"), b"alternate")?;
+        assert!(!analyze_local()?.changes_files());
+        fs::write(dir.join("a-renamed.jar"), b"source")?;
+        let duplicate = analyze_local()?;
+        assert_eq!(duplicate.report.duplicates, ["a-renamed.jar"]);
+        assert!(duplicate.downloads.is_empty());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn project_requests_are_bounded_and_empty_results_are_reused() -> Result<()> {
@@ -1395,6 +1508,42 @@ mod tests {
         // submodule included) instead of disabling all of c2me.
         assert_eq!(selected["C2ME"]["id"], "JAVA21");
         assert!(selected.contains_key("NEEDS"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "Downloads both Forgematica artifacts and checks Modrinth's version_files response"]
+    async fn forgematica_sources_live() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let p = Preferences {
+            loader: "neoforge".into(),
+            version: "1.21.1".into(),
+            build: "21.1.269".into(),
+            ..Default::default()
+        };
+        let http = download::client()?;
+        let v = resolve(&http, &p, "dCKRaeBC", Some("PFUOWUDF")).await?;
+        let binary = mod_file(&v, &p.loader)?;
+        assert_eq!(binary["filename"], "forgematica-0.4.3+mc1.21.1.jar");
+        let source = v["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["filename"].as_str().is_some_and(auxiliary_jar))
+            .context("Sources missing")?;
+        let path = dir.path().join(jar(field(source, "filename")?)?);
+        download::fetch(&http, field(source, "url")?, &hash(source)?, &path).await?;
+        assert!(source_archive(&path)?);
+        let plan = analyze(dir.path().to_owned(), &p, false, None).await?;
+        assert!(plan.replaced.contains(field(source, "filename")?));
+        plan.stage(dir.path(), scan(dir.path())?).await?;
+        assert!(!path.exists());
+        assert!(
+            download::verified(dir.path().join(field(binary, "filename")?), hash(binary)?).await?
+        );
+        assert!(!analyze(dir.path().to_owned(), &p, false, None)
+            .await?
+            .changes_files());
         Ok(())
     }
 

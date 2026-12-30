@@ -449,7 +449,30 @@ pub(super) fn launch_with_agent(
         }
         list
     };
-    let jvm = args("jvm");
+    let mut jvm = args("jvm");
+    // BootstrapLauncher must not load the vanilla client as a second module.
+    // The profile ID used by ${version_name} can differ from the client on disk.
+    if let Some(client) = game
+        .classpath
+        .last()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+    {
+        let profile_jar = format!("{id}.jar");
+        for arg in &mut jvm {
+            if let Some(list) = arg.strip_prefix("-DignoreList=") {
+                if list
+                    .split(',')
+                    .any(|s| s == profile_jar || s == "client-extra")
+                    && !list.split(',').any(|s| s == client)
+                    && !client.contains(',')
+                {
+                    arg.push(',');
+                    arg.push_str(client);
+                }
+            }
+        }
+    }
     if !jvm.iter().any(|v| v == "-cp" || v == "-classpath") {
         cmd.arg(format!("-Djava.library.path={}", game.natives.display()))
             .arg("-cp")
@@ -466,6 +489,45 @@ pub(super) fn launch_with_agent(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ignore_list_includes_actual_client_once_and_keeps_profile_id() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        for (loader, version, build, client) in [
+            ("neoforge", "1.21.1", "21.1.269", "1.21.1.jar"),
+            ("forge", "1.20.1", "47.3.0", "1.20.1.jar"),
+            ("local", "1.21.4", "custom-profile", "custom-client.jar"),
+        ] {
+            let prefs: crate::Preferences = serde_json::from_value(serde_json::json!({
+                "nickname":"FoxPlayer", "version":version, "loader":loader, "build":build,
+                "language":"ru", "festive":true, "arms":"classic"
+            }))?;
+            let id = super::super::loaders::id(&prefs);
+            let original = "-DignoreList=client-extra,${version_name}.jar";
+            for list in [original.to_owned(), format!("{original},{client}")] {
+                let game = super::Game {
+                    meta: serde_json::json!({
+                        "mainClass":"cpw.mods.bootstraplauncher.BootstrapLauncher",
+                        "arguments":{"jvm":[list,"-Dlabel=${version_name}"],"game":["--version","${version_name}"]}
+                    }),
+                    classpath: vec![root.path().join("lib.jar"), root.path().join(client)],
+                    natives: root.path().join("natives"),
+                    index: "1".into(),
+                };
+                let cmd =
+                    super::launch(std::path::Path::new("java.exe"), &game, root.path(), &prefs)?;
+                let args: Vec<_> = cmd
+                    .as_std()
+                    .get_args()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .collect();
+                assert!(args.contains(&format!("-DignoreList=client-extra,{id}.jar,{client}")));
+                assert!(args.contains(&format!("-Dlabel={id}")));
+                assert_eq!(args.last(), Some(&id));
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn matching_portable_runtime_is_preferred_and_revalidated() -> anyhow::Result<()> {
         use std::fs;

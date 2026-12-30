@@ -2663,6 +2663,7 @@ async function launch(friend?:string,world=false) {
   error = null;
   paintLaunchState();
   let confirmed: api.ModConflict | undefined;
+  let repairSources = false;
   try {
     await persist();
     while (true) {
@@ -2676,13 +2677,20 @@ async function launch(friend?:string,world=false) {
       confirmed = conflict;
     }
   } catch (e) {
-    problem(e);
+    const prefix = "mod_sources:";
+    if (typeof e === "string" && e.startsWith(prefix)) {
+      status = {stage:"idle", version:profileId(profile.prefs), percent:0};
+      const canRepair = !friend && !world && modded(profile.prefs.loader);
+      repairSources = await askChoice(tr("modSourcesTitle"), tr("modSourcesHint"),
+        canRepair ? [["repair", tr("auditMods")]] : [], e.slice(prefix.length)) === "repair";
+    } else problem(e);
   } finally {
     launchLock = false;
     grove?.limitGameFps(false);
     paintLaunchState();
     if (confirmed && tab === "mods") void loadMods();
   }
+  if (repairSources) await auditMods();
 }
 let skinActive=false;
 function updateStatus(next: Status) {

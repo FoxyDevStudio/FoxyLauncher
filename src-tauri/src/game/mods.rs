@@ -199,10 +199,14 @@ fn select_version<'a>(versions: &'a [Value], version: Option<&str>) -> Option<&'
     versions
         .iter()
         .filter(|v| version.is_none_or(|id| v["id"] == id))
-        .max_by(|a, b| {
-            a["date_published"]
-                .as_str()
-                .cmp(&b["date_published"].as_str())
+        .max_by_key(|v| {
+            // Keep exact pins. For unpinned installs, prefer a release with a usable file.
+            let auxiliary_only = v["files"].as_array().is_some_and(|files| {
+                files
+                    .iter()
+                    .all(|f| f["filename"].as_str().is_some_and(auxiliary_jar))
+            });
+            (!auxiliary_only, v["date_published"].as_str())
         })
 }
 
@@ -240,6 +244,66 @@ fn primary(v: &Value) -> Result<&Value> {
         .find(|f| f["primary"] == true)
         .or_else(|| files.first())
         .context("No project file")
+}
+
+fn auxiliary_jar(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.strip_suffix(".jar").is_some_and(|stem| {
+        matches!(
+            stem.rsplit_once(['-', '_', '.']).map(|(_, suffix)| suffix),
+            Some("sources" | "src" | "javadoc" | "javadocs")
+        )
+    })
+}
+
+// A single Modrinth release can ship separate builds. Only disqualify a
+// variant if the same release has its exact counterpart for this loader.
+// A lone Fabric JAR may support Quilt, and universal builds can list both.
+fn other_loader_variant(v: &Value, name: &str, loader: &str) -> bool {
+    let Some(files) = v["files"].as_array().filter(|a| a.len() > 1) else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    let separators = ['-', '_', '.', '+'];
+    let mut offset = 0;
+    let mut variant = None;
+    for part in name.split_inclusive(separators) {
+        let tag = part.trim_end_matches(separators);
+        if matches!(tag, "forge" | "neoforge" | "fabric" | "quilt") {
+            if tag == loader || variant.is_some() {
+                return false;
+            }
+            variant = Some(offset..offset + tag.len());
+        }
+        offset += part.len();
+    }
+    let Some(range) = variant else { return false };
+    let mut counterpart = name;
+    counterpart.replace_range(range, loader);
+    files.iter().any(|f| {
+        f["filename"]
+            .as_str()
+            .is_some_and(|n| n.eq_ignore_ascii_case(&counterpart))
+    })
+}
+
+// Modrinth can mark a sources archive as primary. Only rank runnable JARs
+// here; resource packs, shaders and .mrpack files keep their own selection.
+fn mod_file<'a>(v: &'a Value, loader: &str) -> Result<&'a Value> {
+    v["files"]
+        .as_array()
+        .context("Modrinth files")?
+        .iter()
+        .filter(|f| {
+            f["filename"].as_str().is_some_and(|name| {
+                jar(name).is_ok()
+                    && !name.ends_with(".disabled")
+                    && !auxiliary_jar(name)
+                    && !other_loader_variant(v, name, loader)
+            })
+        })
+        .min_by_key(|f| f["primary"] != true)
+        .with_context(|| format!("No installable mod JAR: {}", v["project_id"]))
 }
 
 fn hash(file: &Value) -> Result<String> {
@@ -792,9 +856,8 @@ async fn install_jars(
             ensure!(prev == ver, "Conflicting dependency versions: {project}");
             continue;
         }
-        let file = primary(&v)?;
+        let file = mod_file(&v, &p.loader)?;
         let name = jar(field(file, "filename")?)?;
-        ensure!(name.ends_with(".jar"), "Expected JAR");
         let disabled = dir.join(format!("{name}.disabled"));
         let dest = dir.join(name);
         if let Some((existing, _)) = map.iter().find(|(existing, key)| {
@@ -1254,7 +1317,22 @@ fn tunnel_digest(path: &Path) -> Result<Option<String>> {
     Ok(Some(format!("{:x}", hash.finalize())))
 }
 
-fn active_tunnels(dir: &Path) -> Result<Vec<(String, String)>> {
+fn source_archive(path: &Path) -> Result<bool> {
+    let Ok(archive) = zip::ZipArchive::new(fs::File::open(path)?) else {
+        return Ok(false);
+    };
+    let mut sources = false;
+    for entry in archive.file_names() {
+        let entry = entry?;
+        if entry.ends_with(".class") || entry.ends_with(".jar") {
+            return Ok(false);
+        }
+        sources |= entry.ends_with(".java") || entry.ends_with(".kt") || entry.ends_with(".scala");
+    }
+    Ok(sources)
+}
+
+fn check_mods_and_find_tunnels(dir: &Path) -> Result<Vec<(String, String)>> {
     if !dir.try_exists()? {
         return Ok(Vec::new());
     }
@@ -1264,6 +1342,11 @@ fn active_tunnels(dir: &Path) -> Result<Vec<(String, String)>> {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.ends_with(".disabled") || jar(&name).is_err() || !entry.file_type()?.is_file() {
             continue;
+        }
+        // Older installs may contain a sources JAR. Confirm its contents
+        // before blocking launch, since a real mod can have a similar name.
+        if auxiliary_jar(&name) && source_archive(&entry.path())? {
+            anyhow::bail!("mod_sources:{name}");
         }
         names.push(name);
     }
@@ -1311,7 +1394,7 @@ pub(super) fn prepare_offline_play(
     }
     let dir = mods_dir(root, prefs)?;
     crate::profiles::library::check(&dir)?;
-    for (name, digest) in active_tunnels(&dir)? {
+    for (name, digest) in check_mods_and_find_tunnels(&dir)? {
         let conflict = ModConflict {
             directory: dir.clone(),
             instance: prefs.instance.clone(),
@@ -1445,6 +1528,71 @@ pub(crate) async fn install_modrinth_project(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn loader_siblings_take_precedence_without_guessing_universal_support() -> Result<()> {
+        let release = json!({"files":[
+            {"filename":"example-Forge-1.2.jar","primary":true},
+            {"filename":"example-neoforge-1.2.jar"},
+            {"filename":"example-fabric-1.2.jar"},
+            {"filename":"example-quilt-1.2.jar"}
+        ]});
+        for loader in ["forge", "neoforge", "fabric", "quilt"] {
+            assert_eq!(
+                field(mod_file(&release, loader)?, "filename")?.to_ascii_lowercase(),
+                format!("example-{loader}-1.2.jar")
+            );
+        }
+        let universal = json!({"files":[
+            {"filename":"example-fabric-neoforge.jar","primary":true},
+            {"filename":"example-neoforge.jar"}
+        ]});
+        assert_eq!(
+            mod_file(&universal, "neoforge")?["filename"],
+            "example-fabric-neoforge.jar"
+        );
+        let quilt = json!({"files":[{"filename":"fabric-api.jar"},{"filename":"notes.txt"}]});
+        assert_eq!(mod_file(&quilt, "quilt")?["filename"], "fabric-api.jar");
+        Ok(())
+    }
+
+    #[test]
+    fn skip_source_only_releases_but_preserve_requested_version() {
+        let versions = [
+            json!({"id":"a","date_published":"2025","files":[{"filename":"a.jar"}]}),
+            json!({"id":"b","date_published":"2026","files":[{"filename":"b-sources.jar"}]}),
+        ];
+        assert_eq!(select_version(&versions, None).unwrap()["id"], "a");
+        let pinned = select_version(&versions, Some("b")).unwrap();
+        assert_eq!(pinned["id"], "b");
+        assert!(mod_file(pinned, "forge").is_err());
+    }
+
+    #[test]
+    fn mod_file_skips_primary_sources_and_keeps_binary_preference() -> Result<()> {
+        let mut v = json!({"files":[
+            {"filename":"forgematica-0.4.3+mc1.21.1-sources.jar","primary":true},
+            {"filename":"mod-JAVADOC.JAR"}, {"filename":"notes.zip"},
+            {"filename":"../untrusted.jar"}, {"filename":"off.jar.disabled"}
+        ]});
+        assert!(mod_file(&v, "neoforge").is_err());
+        v["files"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"filename":"forgematica-0.4.3+mc1.21.1.jar"}));
+        assert_eq!(
+            mod_file(&v, "neoforge")?["filename"],
+            "forgematica-0.4.3+mc1.21.1.jar"
+        );
+        v["files"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"filename":"resources-2.0.jar","primary":true}));
+        assert_eq!(mod_file(&v, "neoforge")?["filename"], "resources-2.0.jar");
+        let pack = json!({"files":[{"filename":"pack.mrpack","primary":true}]});
+        assert_eq!(primary(&pack)?["filename"], "pack.mrpack");
+        Ok(())
+    }
+
+    #[test]
     fn mirror_policy_and_jar_rollback() -> Result<()> {
         assert!(pack_mirror(&Url::parse(
             "https://release-assets.githubusercontent.com/file"
@@ -1480,6 +1628,28 @@ mod tests {
     }
 
     #[test]
+    fn preflight_detects_old_source_installs_but_allows_classes_and_disabled_files() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let prefs = Preferences {
+            loader: "neoforge".into(),
+            build: "21.1.269".into(),
+            ..Default::default()
+        };
+        let dir = mods_dir(tmp.path(), &prefs)?;
+        fs::create_dir_all(&dir)?;
+        let jar = dir.join("mod-sources.jar");
+        write_mod(&jar, "example/Mod.java", "source")?;
+        let err = prepare_offline_play(tmp.path(), &prefs, None)
+            .err()
+            .unwrap();
+        assert_eq!(err.to_string(), "mod_sources:mod-sources.jar");
+        fs::rename(&jar, jar.with_added_extension("disabled"))?;
+        write_mod(&jar, "example/Mod.class", "compiled")?;
+        assert!(prepare_offline_play(tmp.path(), &prefs, None)?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn disabled_tunnel_mod_does_not_block_normal_play() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         write_mod(
@@ -1492,7 +1662,7 @@ mod tests {
             "fabric.mod.json",
             r#"{"id":"offlinelan"}"#,
         )?;
-        assert!(active_tunnels(tmp.path())?.is_empty());
+        assert!(check_mods_and_find_tunnels(tmp.path())?.is_empty());
         Ok(())
     }
 
