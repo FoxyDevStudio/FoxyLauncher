@@ -53,8 +53,9 @@ function content(){
     return `<div class="peer"><small>${login} · ${esc(current.id)}</small>${button("unlink",t("Отвязать","Unlink"),current.binding)}</div>
       ${roomContent(current)}
       ${current.authenticated && room?.accepted && room.invitation && contacts.some(c=>c.id===partner)
-        ? `<div class="peer">${button("play",t("Войти в мир","Join world"))}</div>
-            <small>${t("Оба игрока должны нажать «Войти в мир». Нужны Minecraft 1.21.1 и сертификат Foxy Connect.","Both players must choose Join world. Requires Minecraft 1.21.1 and a Foxy Connect certificate.")}</small>`
+        ? `<div class="peer">${button("play",room.host===id?t("Запустить мир на моём ПК","Host world on my PC"):t("Войти в мир друга","Join friend's world"))}</div>
+            <small>${t("Выберите одинаковую сборку 1.21.1 (Vanilla, Fabric или NeoForge). Мир хранится у организатора. При повторном входе нужно новое приглашение.","Select the same 1.21.1 pack (Vanilla, Fabric or NeoForge). The host keeps the save. Reconnecting requires a new invite.")}</small>
+            <details><summary>${t("Выделенный сервер","Dedicated server")}</summary>${button("dedicated",t("Войти с сертификатом","Join with certificate"))}</details>`
         : `<small>${t("Приватное лобби для двух друзей. Оставьте раздел открытым до запуска игры.",
             "Private lobby for two friends. Keep this panel open until launch.")}</small>`}`;
   }
@@ -158,9 +159,16 @@ export function initConnect(callbacks:UI){
     const b=(e.target as Element).closest<HTMLButtonElement>("#foxy-connect button[data-connect]");
     if(!b || b.disabled)return;
     const op=b.dataset.connect!;
-    if(op==="play"){
-      const room=current?.state==="linked" && current.authenticated ? current.room : null;
-      if(room?.accepted && room.invitation)void ui.launch(`connect:${room.id}:${room.invitation}`);
+    if(op==="play" || op==="dedicated"){
+      if(current?.state!=="linked" || !current.authenticated)return;
+      const room=current.room;
+      if(!room?.accepted || !room.invitation)return;
+      const host=room.host===current.id;
+      if(op==="play" && !confirm(host
+        ?t("Запустить сервер на этом ПК для приглашённого друга и принять Minecraft EULA (https://aka.ms/MinecraftEULA)? Друг может видеть ваш IP. При необходимости используется ретранслятор iroh.","Start a server on this PC for your invited friend and accept the Minecraft EULA (https://aka.ms/MinecraftEULA)? Your friend may see your IP. An iroh relay may be used.")
+        :t("Подключиться к ПК друга? Друг может видеть ваш IP. При необходимости используется ретранслятор iroh.","Connect to your friend's PC? They may see your IP. An iroh relay may be used.")))return;
+      const mode=op==="dedicated"?"":host?"host:":"guest:";
+      void ui.launch(`connect:${mode}${room.id}:${room.invitation}`);
       return;
     }
     if(op==="toggle"){

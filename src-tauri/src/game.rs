@@ -309,7 +309,7 @@ async fn run_session(
     let social = app.state::<Social>();
     let transport = if let Some(invite) = invitation {
         app.emit("game:log", "Foxy Connect · Waiting for both players")?;
-        Some((invite, invite.open(&social, store).await?))
+        Some((invite, invite.open(app, &social, store, prefs).await?))
     } else {
         None
     };
@@ -468,13 +468,16 @@ pub(crate) async fn run_minecraft(
         if window.label() != "main" || !cfg!(windows) {
             return Err("Foxy Connect requires the Windows launcher".into());
         }
-        if world.unwrap_or_default()
-            || prefs.version != "1.21.1"
-            || !matches!(prefs.loader.as_str(), "fabric" | "vanilla")
-        {
-            return Err("Foxy Connect requires Minecraft 1.21.1 (Fabric or vanilla)".into());
+        let invite = Invitation::parse(target, &store.folder)?;
+        let supported = matches!(prefs.loader.as_str(), "fabric" | "vanilla")
+            || (invite.hosting.is_some() && prefs.loader == "neoforge");
+        if world.unwrap_or_default() || prefs.version != "1.21.1" || !supported {
+            return Err(
+                "Foxy Connect: use Minecraft 1.21.1 (Vanilla, Fabric or player-hosted NeoForge)"
+                    .into(),
+            );
         }
-        invitation = Some(Invitation::parse(target, &store.folder)?);
+        invitation = Some(invite);
     } else if local_join(friend.as_deref(), world.unwrap_or_default())? {
         let social = app.state::<Social>();
         let live = social.live.lock().map_err(|_| "social lock")?;

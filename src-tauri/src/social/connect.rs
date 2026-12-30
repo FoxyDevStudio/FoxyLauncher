@@ -1,3 +1,4 @@
+pub(crate) mod peer;
 mod transport;
 use super::{public_project_key, valid_project, Social};
 use crate::{profiles::active_profile_id, Store};
@@ -97,8 +98,17 @@ fn server_error(bytes: &[u8]) -> String {
     }
     match error["message"].as_str() {
         Some(
-            msg @ ("not_available" | "busy" | "bad_code" | "rate_limit" | "stale_request"
-            | "wrong_profile" | "sync_first" | "not_linked" | "not_host" | "invalid_device"),
+            msg @ ("not_available"
+            | "busy"
+            | "bad_code"
+            | "rate_limit"
+            | "stale_request"
+            | "new_invite_required"
+            | "wrong_profile"
+            | "sync_first"
+            | "not_linked"
+            | "not_host"
+            | "invalid_device"),
         ) => msg.into(),
         _ => "unavailable".into(),
     }
@@ -174,19 +184,28 @@ pub(crate) struct Invitation {
     room: Uuid,
     id: Uuid,
     profile: Uuid,
+    pub(crate) hosting: Option<bool>,
 }
 
 impl Invitation {
     pub(crate) fn parse(target: &str, folder: &std::path::Path) -> crate::Result<Self> {
+        let (hosting, target) = if let Some(ids) = target.strip_prefix("host:") {
+            (Some(true), ids)
+        } else if let Some(ids) = target.strip_prefix("guest:") {
+            (Some(false), ids)
+        } else {
+            (None, target)
+        };
         let (room, id) = target.split_once(':').ok_or("invalid invitation")?;
         Ok(Self {
+            hosting,
             room: room.parse().map_err(|_| "invalid room")?,
             id: id.parse().map_err(|_| "invalid invitation")?,
             profile: active_profile_id(folder)?,
         })
     }
 
-    async fn check(self, s: &Social, store: &Store) -> anyhow::Result<()> {
+    async fn check(self, s: &Social, store: &Store) -> anyhow::Result<Uuid> {
         use anyhow::{ensure, Error};
         ensure!(
             active_profile_id(&store.folder).map_err(Error::msg)? == self.profile,
@@ -195,13 +214,24 @@ impl Invitation {
         let body = Request::Status {}.body(self.profile).map_err(Error::msg)?;
         let bytes = rpc(s, "foxy_lobby", body).await.map_err(Error::msg)?;
         let lobby: Lobby = serde_json::from_slice(&bytes)?;
+        let Lobby::Linked {
+            authenticated: true,
+            id,
+            room: Some(r),
+            ..
+        } = lobby
+        else {
+            anyhow::bail!("Foxy Connect: invitation unavailable")
+        };
         ensure!(
-            matches!(lobby,Lobby::Linked {authenticated:true,id,room:Some(r),..}
-           if r.id==self.room && r.accepted && r.invitation==Some(self.id) &&
-              (r.host==id || r.guest==Some(id))),
+            r.id == self.room
+                && r.accepted
+                && r.invitation == Some(self.id)
+                && (r.host == id || r.guest == Some(id))
+                && self.hosting.is_none_or(|host| host == (r.host == id)),
             "Foxy Connect: invitation unavailable"
         );
-        Ok(())
+        Ok(id)
     }
 
     pub(crate) async fn heartbeat(self, s: &Social, store: &Store) -> anyhow::Result<()> {
@@ -211,7 +241,26 @@ impl Invitation {
         }
     }
 
-    pub(crate) async fn open(self, s: &Social, store: &Store) -> anyhow::Result<transport::Tunnel> {
+    pub(crate) async fn open(
+        self,
+        app: &tauri::AppHandle,
+        s: &Social,
+        store: &Store,
+        prefs: &crate::Preferences,
+    ) -> anyhow::Result<peer::Channel> {
+        if let Some(host) = self.hosting {
+            let owner = self.check(s, store).await?;
+            return tokio::select! {
+                r=tokio::time::timeout(std::time::Duration::from_secs(480),peer::open(self,app,s,prefs,host,owner))=>Ok(peer::Channel::Peer(Box::new(r??))),
+                r=self.heartbeat(s,store)=>{r?;anyhow::bail!("Invitation expired")},
+            };
+        }
+        self.open_relay(s, store)
+            .await
+            .map(peer::Channel::Dedicated)
+    }
+
+    async fn open_relay(self, s: &Social, store: &Store) -> anyhow::Result<transport::Tunnel> {
         self.check(s, store).await?;
         let device = transport::Device::load(&store.folder)?;
         let payload = json!({"room_ref":self.room,"invitation_ref":self.id,

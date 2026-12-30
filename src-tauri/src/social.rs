@@ -109,6 +109,7 @@ pub(crate) struct Live {
     pub server: Option<Game>,
     pub hosting: bool,
     pub exiting: bool,
+    pub private_stop: Option<tokio::sync::oneshot::Sender<()>>,
     pub stop: Option<tokio::sync::oneshot::Sender<()>>,
     pub error: String,
     pub port: u16,
@@ -760,10 +761,16 @@ pub(crate) fn defer_exit(app: &AppHandle) -> bool {
     let Ok(mut live) = social.live.lock() else {
         return false;
     };
-    if !live.hosting {
+    if live.exiting {
+        return true;
+    }
+    if !live.hosting && live.private_stop.is_none() {
         return false;
     }
     live.exiting = true;
+    if let Some(stop) = live.private_stop.take() {
+        let _ = stop.send(());
+    }
     if let Some(stop) = live.stop.take() {
         let _ = stop.send(());
     }

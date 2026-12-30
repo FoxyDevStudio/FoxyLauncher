@@ -86,7 +86,9 @@ fn copy_mods(source: &Path, dir: &Path) -> Result<()> {
     if source.is_dir() {
         for entry in fs::read_dir(source)? {
             let entry = entry?;
-            let Some(name) = entry.file_name().into_string().ok() else { continue; };
+            let Some(name) = entry.file_name().into_string().ok() else {
+                continue;
+            };
             let source_meta = fs::symlink_metadata(entry.path())?;
             if !source_meta.is_file() || reparse_point(&source_meta) || !valid_mod_name(&name) {
                 continue;
@@ -96,7 +98,9 @@ fn copy_mods(source: &Path, dir: &Path) -> Result<()> {
             let previous_digest = previous.get(&name);
             let occupied = metadata(&target)?.is_some();
             if occupied {
-                let Some(expected) = previous_digest else { continue; };
+                let Some(expected) = previous_digest else {
+                    continue;
+                };
                 if !managed_mod(&target, expected)? {
                     // A user may have replaced a file we originally copied.
                     continue;
@@ -133,7 +137,7 @@ fn copy_mods(source: &Path, dir: &Path) -> Result<()> {
     }
     crate::recovery::save(&manifest, &serde_json::to_vec(&next)?)
 }
-fn whitelist(dir: &Path, names: &[String]) -> Result<()> {
+pub(crate) fn whitelist(dir: &Path, names: &[String]) -> Result<()> {
     let players = names
         .iter()
         .map(|name| -> Result<Value> {
@@ -174,12 +178,13 @@ async fn prepare(root: &Path, dir: &Path, p: &Preferences) -> Result<tokio::proc
                 &dir.join("installer.jar"),
             )
             .await?;
-            let result = super::crash::installer_output(
-                java::command(&exe)
-                    .current_dir(dir)
-                    .args(["-jar", "installer.jar", "--installServer"]),
-            )
-            .await?;
+            let result =
+                super::crash::installer_output(java::command(&exe).current_dir(dir).args([
+                    "-jar",
+                    "installer.jar",
+                    "--installServer",
+                ]))
+                .await?;
             ensure!(
                 result.status.success() && dir.join(&args).exists(),
                 "NeoForge installer failed"
@@ -200,8 +205,8 @@ async fn prepare(root: &Path, dir: &Path, p: &Preferences) -> Result<tokio::proc
                     &dir.join("installer.jar"),
                 )
                 .await?;
-                let result = super::crash::installer_output(
-                    java::command(&exe).current_dir(dir).args([
+                let result =
+                    super::crash::installer_output(java::command(&exe).current_dir(dir).args([
                         "-jar",
                         "installer.jar",
                         "server",
@@ -211,9 +216,8 @@ async fn prepare(root: &Path, dir: &Path, p: &Preferences) -> Result<tokio::proc
                         b,
                         "-dir",
                         ".",
-                    ]),
-                )
-                .await?;
+                    ]))
+                    .await?;
                 ensure!(
                     result.status.success() && dir.join("fabric-server-launch.jar").is_file(),
                     "Fabric installer failed"
@@ -230,18 +234,124 @@ async fn prepare(root: &Path, dir: &Path, p: &Preferences) -> Result<tokio::proc
     cmd.arg("nogui");
     Ok(cmd)
 }
-fn local_properties(port: u16) -> String {
+pub(crate) fn local_properties(port: u16) -> String {
     format!("server-ip=127.0.0.1\nserver-port={port}\nonline-mode=false\nenforce-secure-profile=false\nwhite-list=true\nenforce-whitelist=true\n")
 }
-async fn serve(app: &AppHandle, p: Preferences, mut stop: oneshot::Receiver<()>) -> Result<()> {
+pub(crate) struct PlayerServer {
+    pub port: u16,
+    pub pid: u32,
+    // Dropping a launch or cancelling a connection requests a normal world save and stop.
+    pub(crate) _stop: oneshot::Sender<()>,
+}
+struct Session {
+    owner: uuid::Uuid,
+    guest: uuid::Uuid,
+    name: String,
+    ready: oneshot::Sender<(u16, u32)>,
+}
+
+pub(crate) async fn start_private(
+    app: &AppHandle,
+    p: &Preferences,
+    owner: uuid::Uuid,
+    guest: uuid::Uuid,
+    name: String,
+) -> Result<PlayerServer> {
+    let (exit, shutdown) = oneshot::channel();
+    {
+        let social = app.state::<Social>();
+        let mut live = social
+            .live
+            .lock()
+            .map_err(|_| anyhow::anyhow!("social lock"))?;
+        ensure!(
+            !live.hosting && live.private_stop.is_none() && !live.exiting,
+            "Stop the previous server before hosting"
+        );
+        live.private_stop = Some(exit);
+    }
+    let (stop, rx) = oneshot::channel();
+    let (tx, ready) = oneshot::channel();
+    let session = Session {
+        owner,
+        guest,
+        name,
+        ready: tx,
+    };
+    let app = app.clone();
+    let prefs = p.clone();
+    tauri::async_runtime::spawn(async move {
+        let cancelled = async move {
+            tokio::select! { _ = rx => (), _ = shutdown => () }
+        };
+        if let Err(err) = serve(&app, prefs, cancelled, Some(session)).await {
+            let _ = app.emit("game:log", format!("Foxy Connect: {err:#}"));
+        }
+        let social = app.state::<Social>();
+        let exiting = social.live.lock().is_ok_and(|mut live| {
+            live.private_stop = None;
+            live.exiting
+        });
+        if exiting {
+            app.exit(0);
+        }
+    });
+    let (port, pid) = ready
+        .await
+        .context("Foxy Connect: server stopped before startup. Check the server log")?;
+    Ok(PlayerServer {
+        port,
+        pid,
+        _stop: stop,
+    })
+}
+
+// Offline UUIDs follow names. Do not let a different account inherit an existing player's save.
+fn reserve_name(dir: &Path, name: &str, id: uuid::Uuid) -> Result<()> {
+    ensure!(
+        (3..=16).contains(&name.len())
+            && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'),
+        "Invalid player name"
+    );
+    let path = dir.join(format!("player-{}.id", name.to_ascii_lowercase()));
+    match fs::File::create_new(&path) {
+        Ok(mut f) => std::io::Write::write_all(&mut f, id.as_bytes())?,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            ensure!(
+                fs::read(path)? == id.as_bytes(),
+                "That name belongs to another Foxy ID in this world"
+            );
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+async fn serve(
+    app: &AppHandle,
+    p: Preferences,
+    stop: impl std::future::Future,
+    mut session: Option<Session>,
+) -> Result<()> {
     let store = app.state::<Store>();
     let social = app.state::<Social>();
-    let dir = store
-        .minecraft
-        .join("foxy-servers")
-        .join(mods::token(&p))
-        .join(loaders::id(&p));
+    tokio::pin!(stop);
+    let private = session.is_some();
+    let base = match &session {
+        Some(s) => store
+            .minecraft
+            .join("foxy-worlds")
+            .join(s.owner.to_string()),
+        None => store.minecraft.join("foxy-servers"),
+    };
+    let dir = base.join(mods::token(&p)).join(loaders::id(&p));
     fs::create_dir_all(&dir)?;
+    let mut names = vec![p.nickname.clone()];
+    if let Some(s) = &session {
+        reserve_name(&dir, &p.nickname, s.owner)?;
+        reserve_name(&dir, &s.name, s.guest)?;
+        names.push(s.name.clone());
+    }
     let mut cmd = tokio::select! {
         result = prepare(&store.minecraft, &dir, &p) => result?,
         _ = &mut stop => return Ok(()),
@@ -251,7 +361,7 @@ async fn serve(app: &AppHandle, p: Preferences, mut stop: oneshot::Receiver<()>)
     let port = std::net::TcpListener::bind("127.0.0.1:0")?
         .local_addr()?
         .port();
-    whitelist(&dir, std::slice::from_ref(&p.nickname))?;
+    whitelist(&dir, &names)?;
     fs::write(dir.join("server.properties"), local_properties(port))?;
     fs::write(dir.join("eula.txt"), "eula=true\n")?;
     let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
@@ -285,6 +395,10 @@ async fn serve(app: &AppHandle, p: Preferences, mut stop: oneshot::Receiver<()>)
                     }
                     if !ready && line.contains("Done (") && line.contains("For help") {
                         ready = true;
+                        if let Some(s)=session.take() {
+                            if s.ready.send((port,child.id().context("Server PID")?)).is_err(){break;}
+                            continue;
+                        }
                         let local = Game::new(&store, &p);
                         social.update(app, |s| {
                             s.server = Some(local);
@@ -297,10 +411,12 @@ async fn serve(app: &AppHandle, p: Preferences, mut stop: oneshot::Receiver<()>)
         Ok(())
     }
     .await;
-    social.update(app, |s| {
-        s.server = None;
-        s.port = 0;
-    });
+    if !private {
+        social.update(app, |s| {
+            s.server = None;
+            s.port = 0;
+        });
+    }
     let _ = input.write_all(b"stop\n").await;
     let _ = timeout(Duration::from_secs(30), child.wait()).await;
     result
@@ -326,14 +442,14 @@ pub(crate) async fn host_server(
     let (tx, rx) = oneshot::channel();
     {
         let mut l = social.live.lock().map_err(|_| "social lock")?;
-        if l.hosting {
+        if l.hosting || l.private_stop.is_some() || l.exiting {
             return Err("busy".into());
         }
         l.hosting = true;
         l.stop = Some(tx);
     }
     social.changed(&app);
-    let result = serve(&app, p, rx).await;
+    let result = serve(&app, p, rx, None).await;
     social.update(&app, |s| {
         s.server = None;
         s.hosting = false;
@@ -348,6 +464,17 @@ pub(crate) async fn host_server(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn private_world_names_stay_with_the_same_identity() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let id = uuid::Uuid::new_v4();
+        reserve_name(dir.path(), "Alex", id)?;
+        reserve_name(dir.path(), "Alex", id)?;
+        assert!(reserve_name(dir.path(), "aLeX", uuid::Uuid::new_v4()).is_err());
+        assert!(reserve_name(dir.path(), "../op", id).is_err());
+        Ok(())
+    }
+
     #[test]
     fn client_mod_filter() {
         for name in [
@@ -368,7 +495,9 @@ mod tests {
         let settings = local_properties(32123);
         assert!(settings.lines().any(|line| line == "server-ip=127.0.0.1"));
         assert!(settings.lines().any(|line| line == "server-port=32123"));
-        assert!(settings.lines().any(|line| line == "enforce-whitelist=true"));
+        assert!(settings
+            .lines()
+            .any(|line| line == "enforce-whitelist=true"));
     }
 
     #[test]

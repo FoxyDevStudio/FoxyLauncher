@@ -100,18 +100,8 @@ impl Tunnel {
     }
 
     pub async fn forward(mut self, pid: u32) -> Result<()> {
-        let accept = async {
-            loop {
-                let (socket, peer) = self.listener.accept().await?;
-                if peer.ip().is_loopback()
-                    && owns_socket(pid, peer.port(), self.listener.local_addr()?.port())?
-                {
-                    return Ok::<_, anyhow::Error>(socket);
-                }
-            }
-        };
         let mut game = tokio::select! {
-            result=timeout(Duration::from_secs(120),accept)=>result??,
+            result=timeout(Duration::from_secs(120),accept_game(&self.listener,pid))=>result??,
             _=self.relay.read_u8()=>bail!("Foxy Connect: session closed before login"),
         };
         drop(self.listener);
@@ -121,9 +111,19 @@ impl Tunnel {
     }
 }
 
+pub(super) async fn accept_game(listener: &TcpListener, pid: u32) -> Result<TcpStream> {
+    loop {
+        let (socket, peer) = listener.accept().await?;
+        if peer.ip().is_loopback() && owns_socket(pid, peer.port(), listener.local_addr()?.port())?
+        {
+            return Ok::<_, anyhow::Error>(socket);
+        }
+    }
+}
+
 // An unrelated local process must not consume the authenticated Quick Play connection.
 #[cfg(windows)]
-fn owns_socket(pid: u32, source: u16, target: u16) -> Result<bool> {
+pub(super) fn owns_socket(pid: u32, source: u16, target: u16) -> Result<bool> {
     use std::mem::size_of;
     use windows_sys::Win32::NetworkManagement::IpHelper::{GetTcpTable2, MIB_TCPROW2};
     let mut size = 0;
@@ -164,7 +164,7 @@ fn owns_socket(pid: u32, source: u16, target: u16) -> Result<bool> {
 }
 
 #[cfg(not(windows))]
-fn owns_socket(_: u32, _: u16, _: u16) -> Result<bool> {
+pub(super) fn owns_socket(_: u32, _: u16, _: u16) -> Result<bool> {
     bail!("Foxy Connect requires Windows socket ownership verification")
 }
 

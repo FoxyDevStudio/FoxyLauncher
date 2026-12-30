@@ -1,10 +1,11 @@
 [package]
 name = "foxy-launcher"
-version = "0.1.14"
+version = "0.1.15"
 edition = "2021"
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 [dependencies]
+iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring"] }
 shlex = "2"
 tauri = { version = "2", features = [] }
 tauri-plugin-deep-link = "2"
