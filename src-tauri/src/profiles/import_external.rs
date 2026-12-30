@@ -42,24 +42,59 @@ struct Part {
     version: Option<String>,
 }
 
-fn parse(folder: &str, cfg: &str, pack: Option<&[u8]>) -> Result<Instance> {
-    let setting = |field: &str| {
-        cfg.trim_start_matches('\u{feff}')
-            .lines()
-            .find_map(|line| {
-                let (key, value) = line.split_once('=')?;
-                (key.trim() == field).then(|| value.trim())
-            })
-            .filter(|s| !s.is_empty())
+fn setting<'a>(cfg: &'a str, field: &str) -> Option<&'a str> {
+    cfg.trim_start_matches('\u{feff}').lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key.trim() == field && !value.trim().is_empty()).then(|| value.trim())
+    })
+}
+
+fn max_memory(cfg: &str) -> Option<u32> {
+    setting(cfg, "MaxMemAlloc")
+        .or_else(|| setting(cfg, "MaxMemoryAlloc"))?
+        .parse()
+        .ok()
+        .filter(|m| (1024..=32768).contains(m))
+}
+
+// Read only the limit, never JVM arguments or the Java executable from another launcher.
+fn launcher_memory(instances: &Path) -> Option<u32> {
+    let parent = instances.parent()?;
+    if !metadata(parent).ok()??.is_dir() {
+        return None;
+    }
+    [
+        "prismlauncher.cfg",
+        "freesmlauncher.cfg",
+        "pineconemc.cfg",
+        "multimc.cfg",
+    ]
+    .iter()
+    .find_map(|name| {
+        let path = parent.join(name);
+        let meta = metadata(&path).ok()??;
+        if !meta.is_file() || meta.len() > 1024 * 1024 {
+            return None;
+        }
+        max_memory(&fs::read_to_string(path).ok()?)
+    })
+}
+
+fn parse(folder: &str, cfg: &str, pack: Option<&[u8]>, inherited: u32) -> Result<Instance> {
+    let name = setting(cfg, "name").unwrap_or(folder);
+    let memory = match setting(cfg, "OverrideMemory") {
+        Some(v) if v.eq_ignore_ascii_case("true") || v == "1" => {
+            max_memory(cfg).unwrap_or(inherited)
+        }
+        _ => inherited,
     };
-    let name = setting("name").unwrap_or(folder);
     let mut game_version = String::new();
     let mut loader = "vanilla";
     let mut loader_version = String::new();
     let components = if let Some(bytes) = pack {
         serde_json::from_slice::<Pack>(bytes)?.components
     } else {
-        game_version = setting("IntendedVersion")
+        game_version = setting(cfg, "IntendedVersion")
             .context("Missing Minecraft version")?
             .into();
         Vec::new()
@@ -89,7 +124,7 @@ fn parse(folder: &str, cfg: &str, pack: Option<&[u8]>) -> Result<Instance> {
         game_version,
         loader: loader.into(),
         loader_version,
-        memory: prefs.memory,
+        memory,
     };
     spec.apply(&mut prefs);
     game::validate_settings(&prefs).map_err(anyhow::Error::msg)?;
@@ -142,7 +177,7 @@ struct Plan {
     entries: Vec<(PathBuf, bool)>,
 }
 
-fn inspect(path: &Path, launcher: &str, fallback: Option<&str>) -> Result<Plan> {
+fn inspect(path: &Path, launcher: &str, fallback: Option<&str>, inherited: u32) -> Result<Plan> {
     ensure!(
         metadata(path)?.is_some_and(|m| m.is_dir()),
         "Invalid instance"
@@ -171,6 +206,7 @@ fn inspect(path: &Path, launcher: &str, fallback: Option<&str>) -> Result<Plan> 
             .context("Invalid folder")?,
         &cfg,
         read("mmc-pack.json")?.as_deref(),
+        inherited,
     )?;
     let mut info = External {
         launcher: launcher.into(),
@@ -229,17 +265,18 @@ pub(crate) struct Scan {
     errors: Vec<String>,
 }
 
-fn scan_folder(root: &Path, label: &str, scan: &mut Scan) -> Result<()> {
+fn scan_folder(root: &Path, label: &str, scan: &mut Scan, base_memory: u32) -> Result<()> {
     ensure!(
         metadata(root)?.is_some_and(|m| m.is_dir()),
         "Invalid instances directory"
     );
+    let inherited = launcher_memory(root).unwrap_or(base_memory);
     for entry in fs::read_dir(root)? {
         let path = entry?.path();
         if !metadata(&path)?.is_some_and(|m| m.is_dir()) {
             continue;
         }
-        match inspect(&path, label, None) {
+        match inspect(&path, label, None, inherited) {
             Ok(plan) => scan.items.push(plan.info),
             Err(e) => scan.errors.push(format!("{}: {e:#}", path.display())),
         }
@@ -257,7 +294,11 @@ pub(crate) async fn scan_external_launchers(
     if window.label() != "main" {
         return Err("Wrong window".into());
     }
-    let instance = store.lock()?.profile.prefs.instance.clone();
+    let (instance, base_memory) = {
+        let state = store.lock()?;
+        let prefs = &state.profile.prefs;
+        (prefs.instance.clone(), prefs.base_memory)
+    };
     let scan = tauri::async_runtime::spawn_blocking(move || -> Result<Scan> {
         let mut scan = Scan::default();
         if manual == Some(true) {
@@ -267,7 +308,7 @@ pub(crate) async fn scan_external_launchers(
                     .and_then(Path::file_name)
                     .and_then(|s| s.to_str())
                     .unwrap_or("Portable");
-                scan_folder(&root, label, &mut scan)?;
+                scan_folder(&root, label, &mut scan, base_memory)?;
             }
         } else if let Some(base) = std::env::var_os("APPDATA") {
             for (dir, label) in [
@@ -280,7 +321,7 @@ pub(crate) async fn scan_external_launchers(
                 if metadata(&parent)?.is_none() || !root.try_exists()? {
                     continue;
                 }
-                if let Err(e) = scan_folder(&root, label, &mut scan) {
+                if let Err(e) = scan_folder(&root, label, &mut scan, base_memory) {
                     scan.errors.push(format!("{label}: {e:#}"));
                 }
             }
@@ -367,6 +408,7 @@ fn import_source(
     root: &Path,
     source: &Path,
     name: Option<&str>,
+    base_memory: u32,
     progress: impl FnMut(u8),
 ) -> Result<()> {
     let temp;
@@ -392,9 +434,13 @@ fn import_source(
         } else {
             None
         };
-        inspect(&temp.path().join(folder), "", fallback)?
+        inspect(&temp.path().join(folder), "", fallback, base_memory)?
     } else {
-        inspect(source, "", None)?
+        let inherited = source
+            .parent()
+            .and_then(launcher_memory)
+            .unwrap_or(base_memory);
+        inspect(source, "", None, inherited)?
     };
     let target = name.unwrap_or(&plan.info.spec.name).to_owned();
     copy_instance(root, plan, &target, progress)
@@ -409,7 +455,7 @@ pub(crate) async fn import_external_instance(
     source_path: PathBuf,
     target_name: Option<String>,
 ) -> crate::Result<()> {
-    {
+    let base_memory = {
         let mut state = store.lock()?;
         grants.take(
             window.label(),
@@ -421,12 +467,19 @@ pub(crate) async fn import_external_instance(
             return Err("busy".into());
         }
         state.busy = true;
-    }
+        state.profile.prefs.base_memory
+    };
     let root = store.minecraft.clone();
     let result = tauri::async_runtime::spawn_blocking(move || -> Result<()> {
-        import_source(&root, &source_path, target_name.as_deref(), |percent| {
-            let _ = app.emit("external-import-progress", percent);
-        })
+        import_source(
+            &root,
+            &source_path,
+            target_name.as_deref(),
+            base_memory,
+            |percent| {
+                let _ = app.emit("external-import-progress", percent);
+            },
+        )
     })
     .await;
     store.lock()?.busy = false;
@@ -443,7 +496,13 @@ mod tests {
 
     #[test]
     fn fabric_name_and_versions() -> Result<()> {
-        let spec = parse("fallback", "[General]\r\nname=Лес = дом\r\n", Some(FABRIC))?;
+        let spec = parse(
+            "fallback",
+            "[General]\r\nname=Лес = дом\r\n",
+            Some(FABRIC),
+            8192,
+        )?;
+        assert_eq!(spec.memory, 8192);
         assert_eq!(spec.name, "Лес = дом");
         assert_eq!(spec.game_version, "1.21.1");
         assert_eq!(spec.loader, "fabric");
@@ -453,10 +512,43 @@ mod tests {
 
     #[test]
     fn neoforge_fallback() -> Result<()> {
-        let spec=parse("Forest","name= ",Some(br#"{"components":[{"uid":"net.minecraft","version":"1.21.1"},{"uid":"net.neoforged","version":"21.1.42"}]}"#))?;
+        let spec=parse("Forest","name= ",Some(br#"{"components":[{"uid":"net.minecraft","version":"1.21.1"},{"uid":"net.neoforged","version":"21.1.42"}]}"#), 4096)?;
         assert_eq!(spec.name, "Forest");
         assert_eq!(spec.loader, "neoforge");
         assert_eq!(spec.loader_version, "21.1.42");
+        Ok(())
+    }
+
+    #[test]
+    fn prism_memory_survives_scan_import_and_selection() -> Result<()> {
+        for (cfg, expected) in [
+            ("OverrideMemory=true\nMaxMemAlloc=8192", 8192),
+            ("OverrideMemory=false\nMaxMemAlloc=2048", 6144),
+            ("OverrideMemory=true\nMaxMemAlloc=bad", 6144),
+            ("OverrideMemory=true\nMaxMemAlloc=65536", 6144),
+            ("OverrideMemory=1\nMaxMemoryAlloc=8000", 8000),
+        ] {
+            let tmp = tempfile::tempdir()?;
+            let root = tmp.path().join("PrismLauncher/instances");
+            let source = root.join("Test");
+            fs::create_dir_all(source.join(".minecraft"))?;
+            fs::write(
+                root.parent().unwrap().join("prismlauncher.cfg"),
+                "[General]\nMaxMemAlloc=6144",
+            )?;
+            fs::write(source.join("instance.cfg"), cfg)?;
+            fs::write(source.join("mmc-pack.json"), FABRIC)?;
+            let mut scan = Scan::default();
+            scan_folder(&root, "Prism", &mut scan, 4096)?;
+            assert_eq!(scan.items[0].spec.memory, expected);
+            import_source(tmp.path(), &source, None, 4096, |_| {})?;
+            let spec = crate::profiles::instances(tmp.path())?
+                .pop()
+                .context("No instance")?;
+            let mut prefs = Preferences::default();
+            spec.apply(&mut prefs);
+            assert_eq!(prefs.memory, expected);
+        }
         Ok(())
     }
 
@@ -466,6 +558,14 @@ mod tests {
         let source = tmp.path().join("portable/instances/Forest");
         let game = source.join(".minecraft");
         fs::create_dir_all(game.join("saves/Home"))?;
+        fs::write(
+            tmp.path().join("portable/prismlauncher.cfg"),
+            "[General]\nMaxMemAlloc=8192",
+        )?;
+        fs::write(
+            source.join("instance.cfg"),
+            "OverrideMemory=false\nMaxMemAlloc=2048",
+        )?;
         fs::write(source.join("mmc-pack.json"), FABRIC)?;
         for dir in DIRS {
             fs::create_dir_all(game.join(dir))?;
@@ -485,12 +585,14 @@ mod tests {
             &tmp.path().join("portable/instances"),
             "Portable",
             &mut scan,
+            4096,
         )?;
         assert!(scan.errors.is_empty(), "{:?}", scan.errors);
         assert_eq!(scan.items[0].mods, 1);
         assert_eq!(scan.items[0].worlds, ["Home"]);
         assert_eq!(scan.items[0].size, 9);
-        let plan = inspect(&source, "Portable", None)?;
+        assert_eq!(scan.items[0].spec.memory, 8192);
+        let plan = inspect(&source, "Portable", None, 8192)?;
         let id = plan.info.spec.id.clone();
         let mut events = vec![];
         copy_instance(tmp.path(), plan, "Copy", |p| events.push(p))?;
@@ -533,11 +635,15 @@ mod tests {
                 zip.write_all(bytes)?;
             }
             zip.finish()?;
-            import_source(tmp.path(), &path, None, |_| {})?;
+            import_source(tmp.path(), &path, None, 6144, |_| {})?;
             let entry = fs::read_dir(tmp.path().join("instances"))?
                 .next()
                 .context("No instance")??;
             let id = entry.file_name().to_string_lossy().into_owned();
+            assert_eq!(
+                crate::profiles::read_instance(tmp.path(), &id)?.memory,
+                6144
+            );
             assert_eq!(
                 crate::profiles::read_instance(tmp.path(), &id)?.name,
                 expected

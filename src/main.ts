@@ -1711,13 +1711,19 @@ function promptUpdate() {
 }
 
 function settings() {
+  if (prefsDraft && prefsDraft.instance !== profile.prefs.instance) prefsDraft = undefined;
   const p = prefsDraft ??= {...profile.prefs};
+  const ru = profile.prefs.language === "ru";
+  const name = instances.find(i => i.id === p.instance)?.name;
+  const scope = p.instance ? (ru ? "Сборка" : "Instance") + " · " + (name || p.version)
+    : (ru ? "Обычные версии и новые сборки без своего лимита" : "Standard versions and new instances without a memory limit");
   return `${api.desktop ? '<div id="update-status" role="status"></div>' : ""}${atmosphereControls()}${backgroundControls()}<form id="prefs">
     ${api.desktop ? `<p class="hint">${profile.prefs.language === "ru"
       ? "Обновления из GitHub отключены до поддержки подписи издателя."
       : "GitHub updates are disabled until publisher signatures are supported."}</p>` : ""}
     <label>${tr("memory")}<output>${p.memory} MB</output>
-      <input name="memory" type="range" min="1024" max="32768" step="512" value="${p.memory}"></label>
+      <input name="memory" type="range" min="1024" max="32768" step="${p.memory % 512 ? 1 : 512}" value="${p.memory}">
+      <small>${esc(scope)} · ${ru ? "Сохранено" : "Saved"} ${profile.prefs.memory} MB</small></label>
     <label>${tr("directory")}<input name="gameDir" type="text" placeholder="${esc(defaultDir)}" value="${esc(p.gameDir)}">
       ${profile.prefs.instance ? `<small>${tr("instanceDir")}</small>` : ""}
       <small>${tr("directoryHint")}</small></label>
@@ -1893,29 +1899,34 @@ function bindSettings() {
     if (memory > 6144 && (prefsDraft ?? profile.prefs).memory <= 6144) react("memory");
     prefsDraft = { ...profile.prefs, memory, gameDir: String(data.get("gameDir")).trim(),
       jvm: String(data.get("jvm")).trim(), minimize: data.has("minimize"),closeOnLaunch:data.has("closeOnLaunch"),showSkin:data.has("showSkin"),discord:data.has("discord") };
-    q("output").textContent = memory + " MB";
+    form.querySelector("output")!.textContent = memory + " MB";
     saved = false;
     q("#prefs button").innerHTML = icon("check") + tr("save");
   };
   form.onsubmit = async event => {
     event.preventDefault();
-    if (!prefsDraft || activeJob()) return;
+    if (!prefsDraft || activeJob() || prefsDraft.instance !== profile.prefs.instance) return;
     const {memory,gameDir,jvm,minimize,closeOnLaunch,showSkin,discord} = prefsDraft;
     const next = { ...profile.prefs, memory, gameDir, jvm, minimize, closeOnLaunch, showSkin, discord };
     if (!api.desktop && gameDir && !/^[a-z]:[\\/]/i.test(gameDir)) return problem("invalid_directory");
     try {
-      await saving.catch(() => {});
-      await api.save(next);
+      managing = true;
+      form.inert = true;
+      await savePrefs(next);
       Object.assign(profile.prefs, {memory,gameDir,jvm,minimize,closeOnLaunch,showSkin,discord});
       const item = instances.find(i => i.id === profile.prefs.instance);
       if (item) item.memory = memory;
-      else profile.prefs.baseMemory = memory;
+      if (!next.instance) profile.prefs.baseMemory = memory;
+      prefsDraft = undefined;
       saved = true;
       error = null;
-      paint();
     } catch (e) {
       if (String(e) === "invalid_repo") dropNotice(tr("updateInvalid"));
       else problem(e);
+    } finally {
+      managing = false;
+      form.inert = false;
+      paint();
     }
   };
 }
@@ -2078,7 +2089,8 @@ function instanceRows(tools:boolean) {
       ${icon(item.icon)}<span>${esc(item.name)}<small>${esc(item.game_version)} · ${badge(item.loader,item.loader_version)} · ${item.memory} MB</small></span>
       ${!tools || item.id===profile.prefs.instance ? icon("check") : ""}
     </button>
-    ${tools?`<button title="${tr("shots")}" aria-label="${tr("shots")}" data-media="${item.id}" ${busy}>${icon("images")}</button>
+    ${tools?`<button title="${tr("memory")}" aria-label="${tr("memory")} · ${esc(item.name)}" data-memory-for="${item.id}" ${busy}>${icon("settings-2")}</button>
+      <button title="${tr("shots")}" aria-label="${tr("shots")}" data-media="${item.id}" ${busy}>${icon("images")}</button>
       <button title="${tr("worlds")} · ${tr("backups")}" data-worlds="${item.id}" ${busy}>${icon("globe")}<span class="library-label">${tr("worlds")}</span></button>
       <button class="migrate" title="${tr("migrateTitle")}" aria-label="${tr("migrateTitle")}" data-migrate="${item.id}" ${busy}>${icon("refresh-cw")}</button>
       <button title="${tr("exportPack")}" data-export="${item.id}" ${busy}>${icon("upload")}</button>
@@ -2217,7 +2229,7 @@ function externalDialog(){
       const size=new Intl.NumberFormat(lang,{maximumFractionDigits:1}).format(item.size/1048576);
       return `<article>
         <div><small>${esc(item.launcher)}</small><strong>${esc(item.name)}</strong>
-          Minecraft ${esc(item.game_version)} · ${loaderNames[item.loader as keyof typeof loaderNames]} ${esc(item.loader_version)}
+          Minecraft ${esc(item.game_version)} · ${loaderNames[item.loader as keyof typeof loaderNames]} ${esc(item.loader_version)} · ${ru?"ОЗУ":"RAM"} ${item.memory} MB
           <small title="${esc(item.worlds.join(", "))}">${ru?"Моды":"Mods"} · ${item.mods}　${ru?"Миры":"Worlds"} · ${item.worlds.length}　${size} MiB</small>
         </div>
         <button class="mint-action" data-copy="${i}" ${busy||copied?"disabled":""}>
@@ -2847,6 +2859,16 @@ document.addEventListener("click", (e) => {
   else if (b.id === "refresh") void scanJava();
   else if (b.id === "account") void accountMenu().catch(problem);
   else if (b.id === "fullscreen") void toggleFullscreen();
+  else if(b.dataset.memoryFor) {
+    const id = b.dataset.memoryFor;
+    void manageInstance("select", id).then(() => {
+      if (profile.prefs.instance !== id || activeJob()) return;
+      navigate("settings");
+      const slider = q<HTMLInputElement>("#prefs [name=memory]");
+      slider.scrollIntoView({block:"center"});
+      slider.focus({preventScroll:true});
+    }).catch(problem);
+  }
   else if(b.dataset.worlds)openMedia(b.dataset.worlds,"worlds");
   else if(b.dataset.media)openMedia(b.dataset.media);
   else if(b.dataset.export)transfer(b.dataset.export);

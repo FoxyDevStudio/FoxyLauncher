@@ -450,6 +450,8 @@ pub(super) fn launch_with_agent(
         list
     };
     let mut jvm = args("jvm");
+    // A loader may supply its own heap limit after the active instance's -Xmx.
+    jvm.retain(|arg| !arg.starts_with("-Xmx") && !arg.starts_with("-XX:MaxHeapSize="));
     // BootstrapLauncher must not load the vanilla client as a second module.
     // The profile ID used by ${version_name} can differ from the client on disk.
     if let Some(client) = game
@@ -489,6 +491,41 @@ pub(super) fn launch_with_agent(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    #[ignore = "requires FOXY_TEST_JAVA pointing to a 64-bit Java runtime"]
+    async fn effective_heap_matches_selected_instance() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let prefs = crate::Preferences {
+            memory: 8192,
+            instance: uuid::Uuid::new_v4().to_string(),
+            jvm: "-Xms32M -XX:+PrintFlagsFinal".into(),
+            ..Default::default()
+        };
+        std::fs::create_dir_all(tmp.path().join("instances").join(&prefs.instance))?;
+        let game = super::Game {
+            meta: serde_json::json!({
+                "mainClass": "-version",
+                "arguments":{"jvm":["-Xmx2048M", "-XX:MaxHeapSize=2G"]}
+            }),
+            classpath: vec![tmp.path().join("client.jar")],
+            natives: tmp.path().join("natives"),
+            index: "1".into(),
+        };
+        let exe = std::path::PathBuf::from(std::env::var_os("FOXY_TEST_JAVA").expect("Java path"));
+        let output = super::launch(&exe, &game, tmp.path(), &prefs)?
+            .output()
+            .await?;
+        assert!(output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let heap = stdout
+            .lines()
+            .find(|line| line.split_whitespace().nth(1) == Some("MaxHeapSize"))
+            .expect("Java did not report MaxHeapSize");
+        println!("{heap}");
+        assert_eq!(heap.split_whitespace().nth(3), Some("8589934592"));
+        Ok(())
+    }
+
     #[test]
     fn ignore_list_includes_actual_client_once_and_keeps_profile_id() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;

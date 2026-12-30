@@ -341,6 +341,7 @@ async fn run_session(
             cmd.args(["--server", host, "--port", port]);
         }
     }
+    app.emit("game:log", format!("Java · -Xmx{}M", prefs.memory))?;
     let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -594,12 +595,12 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let dir = temp.path().join("My Game");
         prefs.game_dir = dir.to_string_lossy().into_owned();
-        prefs.memory = 4096;
+        prefs.memory = 8192;
         assert!(validate_settings(&prefs).is_ok());
         let game = install::Game {
             meta: serde_json::json!({
                 "mainClass": "Main",
-                "arguments": {"jvm": ["-Dlauncher=${launcher_name}"]},
+                "arguments": {"jvm": ["-Xmx2048M", "-XX:MaxHeapSize=2G", "-Dlauncher=${launcher_name}"]},
                 "minecraftArguments": "--gameDir ${game_directory}"
             }),
             classpath: vec![temp.path().join("client.jar")],
@@ -609,7 +610,12 @@ mod tests {
         let cmd = java::launch(std::path::Path::new("java.exe"), &game, temp.path(), &prefs)?;
         assert_eq!(cmd.as_std().get_current_dir(), Some(dir.as_path()));
         let args = cmd.as_std().get_args().collect::<Vec<_>>();
-        assert!(args.iter().any(|a| *a == "-Xmx4096M"));
+        let limits = args
+            .iter()
+            .filter_map(|arg| arg.to_str())
+            .filter(|arg| arg.starts_with("-Xmx") || arg.starts_with("-XX:MaxHeapSize="))
+            .collect::<Vec<_>>();
+        assert_eq!(limits, ["-Xmx8192M"]);
         assert!(args.iter().any(|a| *a == "-Dlabel=FoxyLauncher Test"));
         assert!(args.iter().any(|a| *a == "-Dlauncher=FoxyLauncher"));
         assert_eq!(args.last(), Some(&dir.as_os_str()));
